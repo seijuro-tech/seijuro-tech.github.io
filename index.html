@@ -1841,7 +1841,7 @@
             <path d="M5 11a7 7 0 0 0 14 0M12 18v3"></path>
           </svg>
           <span class="led" aria-hidden="true"></span>
-          <span>MIC / VOICE</span>
+          <span id="voiceToggleLabel">MIC / VOICE</span>
         </button>
         <label class="slider-ctrl" for="reactivity">
           <span class="slider-label" data-short="REACT">AUDIO REACTIVITY</span>
@@ -1978,6 +1978,7 @@
       const orbDockRing = $('orbDockRing');
       const captionEl = $('caption');
       const voiceToggle = $('voiceToggle');
+      const voiceToggleLabel = $('voiceToggleLabel');
       const reactivityEl = $('reactivity');
       const reactivityVal = $('reactivityVal');
       const ringsToggle = $('ringsToggle');
@@ -2843,6 +2844,14 @@
             'ASK JARVIS TO RESEARCH A TOPIC',
             'VOICE // "HEY JARVIS, DEEP RESEARCH ON …"',
           ];
+        } else if (standalone.key) {
+          mode = 'STANDBY';
+          title = 'NO ACTIVE RESEARCH';
+          findings = [
+            'STANDALONE CLOUD MODE',
+            'ASK JARVIS TO RESEARCH A TOPIC — LIVE WEB SEARCH VIA OPENROUTER',
+            'SAY OR TYPE // "DEEP RESEARCH ON …"',
+          ];
         } else {
           mode = 'STANDBY';
           title = 'NO ACTIVE RESEARCH';
@@ -3701,10 +3710,15 @@
       };
       const STANDALONE_MODELS = [
         { id: 'openai/gpt-4o-mini', label: 'GPT-4o mini · fast' },
-        { id: 'anthropic/claude-3.5-haiku', label: 'Claude 3.5 Haiku' },
-        { id: 'google/gemini-2.0-flash-001', label: 'Gemini 2.0 Flash' },
+        { id: 'anthropic/claude-haiku-5.5', label: 'Claude Haiku 5.5' },
+        { id: 'google/gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash Lite' },
         { id: 'meta-llama/llama-3.3-70b-instruct', label: 'Llama 3.3 70B' },
       ];
+      // Retired OpenRouter model ids that older installs may still have saved on the phone.
+      const LEGACY_STANDALONE_MODELS = {
+        'anthropic/claude-3.5-haiku': 'anthropic/claude-haiku-5.5',
+        'google/gemini-2.0-flash-001': 'google/gemini-2.5-flash-lite',
+      };
       const DEFAULT_STANDALONE_MODEL = STANDALONE_MODELS[0].id;
       const OPENROUTER_CHAT_URL = 'https://openrouter.ai/api/v1/chat/completions';
       const FISH_TTS_URL = 'https://api.fish.audio/v1/tts';
@@ -3739,6 +3753,40 @@
         renderLinkPanel();
       }
 
+      function standaloneLocalTimeZone() {
+        try { return String(Intl.DateTimeFormat().resolvedOptions().timeZone || ''); } catch (err) { return ''; }
+      }
+
+      function standaloneClockContext() {
+        const now = new Date();
+        const tz = standaloneLocalTimeZone();
+        return `Current local date and time on the user's phone: ${now.toString()}${tz ? ` (${tz})` : ''}.`;
+      }
+
+      function standaloneClockReply(text) {
+        // Local time/date questions are answered from the phone's own clock — no network, no model guesswork.
+        const raw = String(text || '').replace(/\u2019/g, "'").replace(/\s+/g, ' ').trim();
+        if (!raw) return null;
+        const t = raw.toLowerCase().replace(/[?!.]+$/g, '').trim();
+        if (!t || t.length > 80) return null;
+        // A question about another place/timezone ("what time is it in Tokyo") must go to the model.
+        if (/\b(?:in|at)\s+(?!the\b|a\b|an\b|this\b|my\b|your\b|here\b)(?!morning\b|afternoon\b|evening\b|night\b)[a-z][a-z .'-]+$/.test(t)) return null;
+        const lead = /^(?:(?:hey|ok|okay|so)\s+)?(?:jarvis[,\s]+)?(?:sorry[,\s]+)?/i;
+        const core = t.replace(lead, '').replace(/\s+please$/i, '').trim();
+        const both = /^(?:what(?:'s| is)\s+(?:the\s+)?(?:date\s+and\s+time|time\s+and\s+(?:date|day))(?:\s+is\s+it)?|what\s+is\s+the\s+(?:date\s+and\s+time|time\s+and\s+(?:date|day))|tell\s+me\s+(?:the\s+)?(?:date\s+and\s+time|time\s+and\s+(?:date|day))|current\s+(?:date\s+and\s+time|time\s+and\s+date))$/i;
+        const timeOnly = /^(?:what(?:'s| is)\s+(?:the\s+)?time(?:\s+is\s+it)?(?:\s+(?:now|right\s+now))?|what\s+time\s+is\s+it(?:\s+(?:now|right\s+now))?|what\s+time\s+do\s+you\s+have|tell\s+me\s+(?:the\s+)?(?:current\s+)?time(?:\s+now)?|got\s+the\s+time|current\s+time|time\s+now|the\s+time(?:\s+now)?)$/i;
+        const dateOnly = /^(?:what(?:'s| is)\s+(?:today'?s\s+|the\s+)?date(?:\s+today)?(?:\s+is\s+it)?|what\s+day\s+is\s+(?:it|today)(?:\s+today)?|what\s+date\s+is\s+it(?:\s+today)?|today'?s\s+date|what(?:'s| is)\s+today(?:'s\s+date)?|current\s+date|the\s+date(?:\s+today)?)$/i;
+        const kind = both.test(core) ? 'both' : (timeOnly.test(core) ? 'time' : (dateOnly.test(core) ? 'date' : ''));
+        if (!kind) return null;
+        const now = new Date();
+        const time = now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+        const date = now.toLocaleDateString([], { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+        const reply = kind === 'both' ? `It is ${time} on ${date}, Sir.`
+          : kind === 'date' ? `Today is ${date}, Sir.`
+          : `It is ${time}, Sir.`;
+        return { kind, reply };
+      }
+
       function lsGet(key) {
         try { return window.localStorage.getItem(key) || ''; } catch (err) { return ''; }
       }
@@ -3752,7 +3800,9 @@
       function loadStandaloneSettings() {
         standalone.key = lsGet(STANDALONE_LS.chatKey).trim();
         const savedModel = lsGet(STANDALONE_LS.model);
-        standalone.model = STANDALONE_MODELS.some((m) => m.id === savedModel) ? savedModel : DEFAULT_STANDALONE_MODEL;
+        const migratedModel = LEGACY_STANDALONE_MODELS[savedModel] || savedModel;
+        standalone.model = STANDALONE_MODELS.some((m) => m.id === migratedModel) ? migratedModel : DEFAULT_STANDALONE_MODEL;
+        if (savedModel && migratedModel !== savedModel) lsSet(STANDALONE_LS.model, standalone.model);
         standalone.ttsKey = lsGet(STANDALONE_LS.ttsKey).trim();
         try {
           const raw = lsGet(STANDALONE_LS.ttsProfile);
@@ -3905,7 +3955,7 @@
           pushLiveFeed(chatKey ? 'STANDALONE // CLOUD LINK CONFIGURED' : 'STANDALONE // VOICE KEY SAVED');
           if (chatKey) {
             closeLinkPanel();
-            flashCaption('STANDALONE READY // TAP IDLE TO TALK OR TAP LINK TO EDIT', 5200);
+            flashCaption('STANDALONE READY // TAP TALK TO JARVIS OR TAP LINK TO EDIT', 5200);
           } else {
             setLinkNotice('Fish voice key saved. Add an OpenRouter key to chat without the laptop.', 7000);
             flashCaption('VOICE KEY SAVED // SAME “JARVIS” VOICE ON THIS DEVICE', 4200);
@@ -3999,6 +4049,7 @@
             rec.abort();
           } catch (err) { /* ignore */ }
         }
+        syncPhoneTalkControl();
         if (!wasActive) return;
         if (currentState === 'listening' && alertState.level === 'none' && !micActive && !voiceBridge.busy) setState('idle');
         if (!quiet && captionEl.textContent === 'LISTENING // SPEAK YOUR COMMAND…') setCaption('');
@@ -4007,6 +4058,14 @@
       function startBrowserTalk() {
         if (talk.active) { stopBrowserTalk(); return; }
         if (isInsecureLanOrigin()) { showMicError(); return; }
+        if (!live.online && !standalone.key) {
+          // Nothing can answer yet: collect the key (or pairing) instead of pretending to listen.
+          openLinkPanel(false);
+          flashCaption(live.pairRequired
+            ? 'PAIRING REQUIRED // OPEN THE DESKTOP PAIR PANEL OR ITS PAIRING LINK'
+            : 'LAPTOP OFFLINE // ADD AN OPENROUTER KEY TO TALK ON THIS DEVICE', 5600);
+          return;
+        }
         const Ctor = speechRecognitionCtor();
         if (!Ctor) {
           flashCaption('VOICE INPUT NOT SUPPORTED IN THIS BROWSER // TAP LINK TO TYPE A MESSAGE', 5200);
@@ -4031,6 +4090,7 @@
         talk.sent = false;
         talk.error = '';
         talk.startedAt = Date.now();
+        syncPhoneTalkControl();
         try {
           rec.lang = 'en-US';
           rec.continuous = false;
@@ -4067,8 +4127,9 @@
         rec.onerror = (event) => {
           if (talk.rec !== rec) return;
           const code = String((event && event.error) || '');
-          talk.error = code || 'error';
+          // An aborted recognition is not an error: never let it poison a final transcript.
           if (code === 'aborted') return;
+          talk.error = code || 'error';
           if (code === 'not-allowed' || code === 'service-not-allowed') {
             flashCaption('MICROPHONE PERMISSION BLOCKED // ALLOW MIC ACCESS FOR THIS SITE IN BROWSER SETTINGS AND TRY AGAIN', 6500);
           } else if (code === 'no-speech') {
@@ -4084,11 +4145,12 @@
         rec.onend = () => {
           if (talk.rec !== rec) return;
           const text = talk.finalText;
-          const err = talk.error;
           talk.rec = null;
           talk.active = false;
+          syncPhoneTalkControl();
           if (currentState === 'listening' && alertState.level === 'none' && !micActive && !voiceBridge.busy) setState('idle');
-          if (text && !err && !talk.sent) {
+          // A final transcript always gets sent, even if the recognizer fires a late error/abort after it.
+          if (text && !talk.sent) {
             talk.sent = true;
             pushLiveFeed(`HEARD // ${clipText(text, 84)}`);
             void askJarvis(text, { source: 'voice', speak: true });
@@ -4099,6 +4161,7 @@
         } catch (err) {
           talk.rec = null;
           talk.active = false;
+          syncPhoneTalkControl();
           if (currentState === 'listening' && alertState.level === 'none' && !micActive) setState('idle');
           flashCaption('VOICE INPUT UNAVAILABLE // TAP LINK TO TYPE INSTEAD', 4200);
         }
@@ -4107,6 +4170,34 @@
       function toggleBrowserTalk() {
         if (talk.active) stopBrowserTalk();
         else startBrowserTalk();
+      }
+
+      // On the phone with no laptop link (the standalone app / public PWA), the footer microphone button
+      // is the primary talk control. When the laptop host IS linked — or on a local file:// preview —
+      // it stays the WebAudio reactivity mic.
+      function phoneStandaloneTalkMode() {
+        return isPhoneLikeDevice() && !live.online && /^https?:$/.test(window.location.protocol);
+      }
+
+      function syncPhoneTalkControl() {
+        if (!voiceToggle) return;
+        if (!phoneStandaloneTalkMode()) {
+          if (voiceToggleLabel) setTextIfChanged(voiceToggleLabel, 'MIC / VOICE');
+          voiceToggle.title = 'Toggle microphone / voice input';
+          if (!micActive) {
+            voiceToggle.setAttribute('aria-pressed', 'false');
+            voiceToggle.classList.remove('is-live');
+            voiceToggle.removeAttribute('aria-busy');
+            voiceToggle.classList.remove('is-pending');
+          }
+          return;
+        }
+        if (voiceToggleLabel) setTextIfChanged(voiceToggleLabel, talk.active ? 'LISTENING…' : 'TALK TO JARVIS');
+        voiceToggle.title = talk.active ? 'Tap to stop listening' : 'Tap to talk to JARVIS';
+        voiceToggle.setAttribute('aria-pressed', talk.active ? 'true' : 'false');
+        voiceToggle.classList.toggle('is-live', Boolean(talk.active));
+        voiceToggle.classList.remove('is-pending');
+        voiceToggle.removeAttribute('aria-busy');
       }
 
       // ── Host voice bridge (wake word + local STT sidecar over SSE) ───────────
@@ -4696,8 +4787,22 @@
             flashCaption(shown, 14000);
             if (alertState.level === 'none' && !micActive) setState('idle');
           }
-          return { ok: true, reply, engine: 'openrouter-standalone', provider: 'openrouter', ...(meta || {}) };
+          return {
+            ok: true, reply,
+            engine: (meta && meta.engine) || 'openrouter-standalone',
+            provider: (meta && meta.provider) || 'openrouter',
+            ...(meta || {}),
+          };
         };
+
+        // Local clock questions ("what time is it", "what's the date") work entirely on the phone.
+        const clockAnswer = standaloneClockReply(text);
+        if (clockAnswer) {
+          standalone.history.push({ role: 'user', content: text }, { role: 'assistant', content: clockAnswer.reply });
+          if (standalone.history.length > 12) standalone.history = standalone.history.slice(-12);
+          standalone.turnCount += 1;
+          return finish(clockAnswer.reply, { local: true, localKind: clockAnswer.kind, engine: 'device-clock', provider: 'device', model: 'device-clock', source });
+        }
 
         // Deep research / live lookup: OpenRouter web search server tool → real findings in the card.
         if (isResearchRequest(text)) {
@@ -4725,6 +4830,7 @@
                 content:
                   'You are J.A.R.V.I.S. delivering a real-time web research briefing in STANDALONE PHONE MODE ' +
                   '(the owner\'s desktop PC is unreachable, so you have no PC tools, files or memory). ' +
+                  `The current local date and time is ${new Date().toString()}. ` +
                   'Search the live web for current facts. Return ONLY 4 to 5 concise findings, one per line: no preamble, no markdown, ' +
                   'no bullet characters, no numbering. Each line must be one factual sentence of at most 22 words and should name its ' +
                   'source in parentheses when available. Never invent sources or facts; if results are insufficient, say so plainly.',
@@ -4764,9 +4870,9 @@
         const messages = [
           {
             role: 'system',
-            content: STANDALONE_SYSTEM_PROMPT + (hostIssue
+            content: STANDALONE_SYSTEM_PROMPT + ' ' + standaloneClockContext() + (hostIssue
               ? ' The desktop link just failed, so this reply comes directly from the cloud on the user\'s device.'
-              : ''),
+              : ' Use the phone\'s local date/time above whenever the user asks about time, date or day.'),
           },
           ...standalone.history.slice(-6).map((m) => ({ role: m.role, content: m.content })),
           { role: 'user', content: text },
@@ -4806,9 +4912,26 @@
         const speak = options.speak !== false;
         const useHttp = /^https?:$/.test(window.location.protocol) && typeof window.fetch === 'function';
         const cloudReady = Boolean(standalone.key) && typeof window.fetch === 'function';
-        if (!useHttp && !cloudReady) {
+        // Standalone route = no laptop host (public PWA site, local file, or host link went away).
+        const standaloneRoute = !useHttp || (!live.online && !linkConnected);
+        const clockAnswer = standaloneRoute ? standaloneClockReply(text) : null;
+        if (!useHttp && !cloudReady && !clockAnswer) {
           flashCaption('VOICE LINK OFFLINE // OPEN THE HUD FROM THE JARVIS SERVER TO ASK BY VOICE', 5200);
           return { ok: false, reply: '', reason: 'offline' };
+        }
+        // Phone standalone with no OpenRouter key yet: ask for the key instead of requesting /api/chat
+        // from a static host (which would only produce an ugly HTTP 404). Local clock answers still work.
+        if (standaloneRoute && !cloudReady && !clockAnswer) {
+          if (live.pairRequired) {
+            openLinkPanel(false);
+            flashCaption('PAIRING REQUIRED // SCAN THE QR IN THE DESKTOP PAIR PANEL OR OPEN ITS PAIRING LINK', 6500);
+            if (alertState.level === 'none' && !micActive) setState('idle');
+            return { ok: false, reply: '', reason: 'pairing' };
+          }
+          openLinkPanel(false);
+          flashCaption('LAPTOP OFFLINE // ADD AN OPENROUTER KEY TO CHAT ON THIS DEVICE', 5600);
+          if (alertState.level === 'none' && !micActive) setState('idle');
+          return { ok: false, reply: '', reason: 'nokey' };
         }
         voiceBridge.busy = true;
         const turn = ++voiceBridge.turnSeq;
@@ -4819,8 +4942,9 @@
         const abortTimer = controller ? window.setTimeout(() => { try { controller.abort(); } catch (err) { /* ignore */ } }, 90000) : 0;
         const signal = controller ? controller.signal : undefined;
         try {
-          // Phone standalone: backend not linked (or no server at all) and a device key is saved → cloud direct.
-          if (cloudReady && (!useHttp || (!live.online && !linkConnected))) {
+          // Phone standalone: backend not linked (or no server at all). Local clock answers need no key;
+          // otherwise a device key routes the turn straight to OpenRouter.
+          if (clockAnswer || (cloudReady && standaloneRoute)) {
             return await runStandaloneTurn(text, { turn, speak, source, signal });
           }
           // Host backend first when the laptop is online: full PC capabilities, tools, memory and host TTS.
@@ -5088,7 +5212,14 @@
 
       // ── Controls ─────────────────────────────────────────────────────────────
       researchToggle.addEventListener('click', toggleResearch);
-      voiceToggle.addEventListener('click', () => { void toggleMic(true); });
+      voiceToggle.addEventListener('click', () => {
+        if (phoneStandaloneTalkMode()) {
+          if (micActive) stopMic();
+          toggleBrowserTalk();
+          return;
+        }
+        void toggleMic(true);
+      });
       defenseToggle.addEventListener('click', () => { void onDefenseToggleClick(); });
       reactivityEl.addEventListener('input', () => setReactivity(reactivityEl.value));
       ringsToggle.addEventListener('click', () => {
@@ -5470,6 +5601,7 @@
         if (app.dataset.live !== (online ? 'true' : 'false')) app.dataset.live = online ? 'true' : 'false';
         if (liveStrip && liveStrip.dataset.online !== (online ? 'true' : 'false')) liveStrip.dataset.online = online ? 'true' : 'false';
         updateLinkLabel();
+        syncPhoneTalkControl();
 
         // Runtime / detail.
         const runtimeText = online ? (live.runtimeState || 'ONLINE') : '';
