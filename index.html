@@ -997,6 +997,42 @@
     }
     .caption.is-empty { opacity: 0.5; }
 
+    .device-actions {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 6px 8px;
+      max-width: min(92vw, 720px);
+    }
+    .device-actions[hidden] { display: none !important; }
+    .device-action {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 36px;
+      padding: 0 14px;
+      border: 1px solid rgba(0, 229, 255, 0.55);
+      border-radius: 2px;
+      background: rgba(0, 229, 255, 0.12);
+      color: #eaffff;
+      font-size: 9.5px;
+      font-weight: 500;
+      letter-spacing: 0.14em;
+      line-height: 1;
+      white-space: nowrap;
+      text-decoration: none;
+      cursor: pointer;
+      box-shadow: 0 0 14px rgba(0, 229, 255, 0.16);
+      transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+    }
+    .device-action:hover, .device-action:focus-visible {
+      border-color: #eaffff;
+      background: rgba(0, 229, 255, 0.2);
+      outline: none;
+      box-shadow: 0 0 20px rgba(0, 229, 255, 0.28);
+    }
+
     .controls {
       display: flex;
       align-items: center;
@@ -1562,6 +1598,7 @@
         padding-bottom: max(10px, env(safe-area-inset-bottom));
       }
       .caption { max-width: 94vw; font-size: 10px; line-height: 1.5; letter-spacing: 0.13em; }
+      .device-action { min-height: 40px; padding: 0 13px; font-size: 9px; letter-spacing: 0.11em; }
       .controls { gap: 8px 6px; max-width: 100%; }
       .ctrl-btn, .slider-ctrl {
         height: 44px;
@@ -1834,6 +1871,7 @@
 
     <footer class="bottombar">
       <div class="caption is-empty" id="caption" role="status" aria-live="polite">AWAITING INPUT // SYSTEM IDLE</div>
+      <div class="device-actions" id="deviceActions" aria-label="Device actions" hidden></div>
       <div class="controls">
         <button type="button" class="ctrl-btn" id="voiceToggle" aria-pressed="false" title="Toggle microphone / voice input">
           <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1977,6 +2015,7 @@
       const rcResize = $('rcResize');
       const orbDockRing = $('orbDockRing');
       const captionEl = $('caption');
+      const deviceActionsEl = $('deviceActions');
       const voiceToggle = $('voiceToggle');
       const voiceToggleLabel = $('voiceToggleLabel');
       const reactivityEl = $('reactivity');
@@ -3729,7 +3768,20 @@
         'Keep replies concise (2–4 short sentences unless more detail is clearly required). ' +
         'You are running in STANDALONE PHONE MODE: the owner\'s desktop PC is unreachable, so you have NO access to ' +
         'their PC, its files, desktop apps, local tools, smart home, memory store or Guard sensors. ' +
-        'Never claim to have used those PC capabilities. You can answer questions, explain concepts, draft text and reason.';
+        'Never claim to have used those PC capabilities. You can answer questions, explain concepts, draft text and reason. ' +
+        'You CAN however control the phone in the user\'s hand: open installed apps, open web links and run Google searches. ' +
+        'These are real capabilities — never claim you cannot open apps on this phone. ' +
+        'To open an app, open a URL or search the web, append a directive on a final separate line exactly in this syntax: ' +
+        '[[act:open_app:App Name]] [[act:url:https://example.com]] [[act:google:query]] ' +
+        'For example, when the user says "Open TikTok", reply "Opening TikTok, Sir." and add [[act:open_app:TikTok]]; ' +
+        'for several apps emit several [[act:open_app:…]] directives; for a website emit [[act:url:https://…]]; ' +
+        'for a web search emit [[act:google:…]]. ' +
+        'Common app names: TikTok, YouTube, YouTube Music, Spotify, Netflix, Instagram, WhatsApp, Facebook, Messenger, ' +
+        'Snapchat, Telegram, X, Threads, Reddit, Discord, LinkedIn, Amazon, Gmail, Chrome, Maps, Google Maps, Drive, Photos, ' +
+        'Calendar, Play Store, Google, ChatGPT, Gemini, Claude, Perplexity, Uber, Waze, Settings, Camera, Messages, Phone, Mail. ' +
+        'Do not say an app is open until after the directive; confirm briefly like "Opening TikTok, Sir." ' +
+        'Never mention directives or their syntax. If an app is not one you can launch, say so honestly and suggest a web search. ' +
+        'Never emit PC-only directives (folder, media, screenshot, skill, forge, devices) on this phone.';
 
       const standalone = {
         key: '',
@@ -3785,6 +3837,331 @@
           : kind === 'date' ? `Today is ${date}, Sir.`
           : `It is ${time}, Sir.`;
         return { kind, reply };
+      }
+
+      // ── Phone device launcher (open apps / links on the current device) ──────
+      // Browsers cannot enumerate installed apps, but common Android apps launch with an intent://
+      // URI (carrying the app's website as fallback), iOS uses its documented URL schemes, and a
+      // desktop preview opens the app website. Unmapped apps are reported honestly.
+      const DEVICE_APPS = [
+        { id: 'tiktok', name: 'TikTok', aliases: ['tik tok', 'tik-tok', 'tiktok lite'], web: 'https://www.tiktok.com/', ios: 'snssdk1233://', pkg: 'com.zhiliaoapp.musically', scheme: 'https', data: 'www.tiktok.com' },
+        { id: 'youtube', name: 'YouTube', aliases: ['yt', 'youtube app'], web: 'https://www.youtube.com/', ios: 'youtube://', pkg: 'com.google.android.youtube' },
+        { id: 'youtube-music', name: 'YouTube Music', aliases: ['yt music', 'youtube music app'], web: 'https://music.youtube.com/', ios: 'youtubemusic://', pkg: 'com.google.android.apps.youtube.music' },
+        { id: 'spotify', name: 'Spotify', aliases: ['spotify music'], web: 'https://open.spotify.com/', ios: 'spotify://', pkg: 'com.spotify.music' },
+        { id: 'netflix', name: 'Netflix', aliases: ['netflix app'], web: 'https://www.netflix.com/', ios: 'nflx://', pkg: 'com.netflix.mediaclient' },
+        { id: 'instagram', name: 'Instagram', aliases: ['insta', 'ig', 'instagram app'], web: 'https://www.instagram.com/', ios: 'instagram://app', pkg: 'com.instagram.android' },
+        { id: 'whatsapp', name: 'WhatsApp', aliases: ['whats app', 'wa'], web: 'https://web.whatsapp.com/', ios: 'whatsapp://send', pkg: 'com.whatsapp', scheme: 'whatsapp', data: 'send' },
+        { id: 'facebook', name: 'Facebook', aliases: ['fb', 'facebook app'], web: 'https://www.facebook.com/', ios: 'fb://', pkg: 'com.facebook.katana' },
+        { id: 'messenger', name: 'Messenger', aliases: ['facebook messenger', 'fb messenger', 'messenger app'], web: 'https://www.messenger.com/', ios: 'fb-messenger://', pkg: 'com.facebook.orca' },
+        { id: 'snapchat', name: 'Snapchat', aliases: ['snap', 'snapchat app'], web: 'https://www.snapchat.com/', ios: 'snapchat://', pkg: 'com.snapchat.android' },
+        { id: 'telegram', name: 'Telegram', aliases: ['telegram app', 'tg'], web: 'https://web.telegram.org/', ios: 'tg://', pkg: 'org.telegram.messenger', scheme: 'tg', data: '' },
+        { id: 'x', name: 'X', aliases: ['twitter', 'x twitter', 'x app', 'twitter app'], web: 'https://x.com/', ios: 'twitter://', pkg: 'com.twitter.android' },
+        { id: 'threads', name: 'Threads', aliases: ['threads app'], web: 'https://www.threads.net/', ios: 'barcelona://', pkg: 'com.instagram.barcelona' },
+        { id: 'reddit', name: 'Reddit', aliases: ['reddit app'], web: 'https://www.reddit.com/', ios: 'reddit://', pkg: 'com.reddit.frontpage' },
+        { id: 'discord', name: 'Discord', aliases: ['discord app'], web: 'https://discord.com/app', ios: 'discord://', pkg: 'com.discord', scheme: 'discord', data: '' },
+        { id: 'linkedin', name: 'LinkedIn', aliases: ['linked in', 'linkedin app'], web: 'https://www.linkedin.com/', ios: 'linkedin://', pkg: 'com.linkedin.android' },
+        { id: 'amazon', name: 'Amazon', aliases: ['amazon shopping', 'amazon app'], web: 'https://www.amazon.com/', ios: 'amzn://', pkg: 'com.amazon.mShop.android.shopping' },
+        { id: 'gmail', name: 'Gmail', aliases: ['google mail', 'gmail app'], web: 'https://mail.google.com/', ios: 'googlegmail://', pkg: 'com.google.android.gm', scheme: 'googlegmail', data: '' },
+        { id: 'maps', name: 'Maps', aliases: ['map', 'maps app', 'google maps', 'gmaps', 'apple maps'], web: 'https://maps.google.com/', ios: 'maps://', pkg: 'com.google.android.apps.maps' },
+        { id: 'drive', name: 'Google Drive', aliases: ['drive', 'google drive', 'google drive app'], web: 'https://drive.google.com/', ios: 'googledrive://', pkg: 'com.google.android.apps.docs' },
+        { id: 'photos', name: 'Google Photos', aliases: ['photos', 'photos app', 'gallery', 'google photos'], web: 'https://photos.google.com/', ios: 'photos-redirect://', pkg: 'com.google.android.apps.photos' },
+        { id: 'calendar', name: 'Google Calendar', aliases: ['calendar', 'calendar app', 'google calendar'], web: 'https://calendar.google.com/', ios: 'calshow://', pkg: 'com.google.android.calendar' },
+        { id: 'chrome', name: 'Chrome', aliases: ['google chrome', 'chrome browser'], web: 'https://www.google.com/', ios: 'googlechrome://', pkg: 'com.android.chrome' },
+        { id: 'firefox', name: 'Firefox', aliases: ['firefox browser'], web: 'https://www.google.com/', ios: 'firefox://', pkg: 'org.mozilla.firefox' },
+        { id: 'play-store', name: 'Play Store', aliases: ['google play', 'google play store', 'play store', 'play', 'app store'], web: 'https://play.google.com/store', pkg: 'com.android.vending' },
+        { id: 'google', name: 'Google', aliases: ['google app', 'google search'], web: 'https://www.google.com/', pkg: 'com.google.android.googlequicksearchbox' },
+        { id: 'chatgpt', name: 'ChatGPT', aliases: ['chat gpt', 'openai chatgpt', 'openai'], web: 'https://chatgpt.com/', ios: 'chatgpt://', pkg: 'com.openai.chatgpt' },
+        { id: 'claude', name: 'Claude', aliases: ['claude ai', 'anthropic claude'], web: 'https://claude.ai/', ios: 'claude://', pkg: 'com.anthropic.claude' },
+        { id: 'gemini', name: 'Gemini', aliases: ['google gemini', 'gemini ai'], web: 'https://gemini.google.com/', ios: 'googlegemini://', pkg: 'com.google.android.apps.bard' },
+        { id: 'perplexity', name: 'Perplexity', aliases: ['perplexity ai'], web: 'https://www.perplexity.ai/', ios: 'perplexity://', pkg: 'ai.perplexity.app.android' },
+        { id: 'uber', name: 'Uber', aliases: ['uber app'], web: 'https://m.uber.com/', ios: 'uber://', pkg: 'com.ubercab', scheme: 'uber', data: '' },
+        { id: 'waze', name: 'Waze', aliases: ['waze app'], web: 'https://www.waze.com/', ios: 'waze://', pkg: 'com.waze', scheme: 'waze', data: '' },
+        { id: 'settings', name: 'Settings', aliases: ['system settings', 'preferences', 'settings app'], ios: 'App-prefs://', uri: 'intent:#Intent;action=android.settings.SETTINGS;end' },
+        { id: 'camera', name: 'Camera', aliases: ['camera app'], ios: 'camera://', uri: 'intent:#Intent;action=android.media.action.STILL_IMAGE_CAMERA;end' },
+        { id: 'messages', name: 'Messages', aliases: ['message', 'sms', 'text messages', 'messaging', 'messages app'], ios: 'sms:', uri: 'sms:' },
+        { id: 'phone', name: 'Phone', aliases: ['dialer', 'phone app', 'call'], ios: 'tel:', uri: 'tel:' },
+        { id: 'mail', name: 'Mail', aliases: ['email', 'mail app', 'default mail'], ios: 'mailto:', uri: 'mailto:' },
+        { id: 'browser', name: 'Browser', aliases: ['web browser', 'internet', 'safari'], web: 'https://www.google.com/' },
+      ];
+
+      const deviceActionsState = { actions: [] };
+
+      function detectDevicePlatform() {
+        try {
+          const ua = navigator.userAgent || '';
+          const touch = Number(navigator.maxTouchPoints) || 0;
+          if (/Android/i.test(ua)) return 'android';
+          if (/iPad|iPhone|iPod/i.test(ua) || (/Macintosh/i.test(ua) && touch > 1)) return 'ios';
+        } catch (err) { /* ignore */ }
+        return 'desktop';
+      }
+
+      function normalizeDeviceAppName(raw) {
+        return String(raw || '')
+          .toLowerCase()
+          .replace(/&/g, ' and ')
+          .replace(/['\u2019]/g, '')
+          .replace(/[^a-z0-9+]+/g, ' ')
+          .trim()
+          .replace(/^(?:open|launch|start|run)\s+/, '')
+          .replace(/^(?:the\s+)/, '')
+          .replace(/\s+(?:on|from)\s+(?:my|this|the)\s+(?:phone|ipad|tablet|device|iphone|android|mobile)$/, '')
+          .replace(/\s+(?:phone|mobile|app|application)$/, '')
+          .trim();
+      }
+
+      function resolveDeviceApp(rawName) {
+        const q = normalizeDeviceAppName(rawName);
+        if (!q) return null;
+        let best = null;
+        let bestScore = 0;
+        for (const app of DEVICE_APPS) {
+          const terms = [app.name, ...(app.aliases || [])];
+          for (const term of terms) {
+            const a = normalizeDeviceAppName(term);
+            if (!a) continue;
+            let score = 0;
+            if (q === a) score = 1000 + a.length;
+            else if (a.length >= 3 && (q.startsWith(`${a} `) || q.endsWith(` ${a}`))) score = 600 + a.length;
+            else if (a.length >= 3 && ` ${q} `.includes(` ${a} `)) score = 500 + a.length;
+            else if (q.length >= 3 && a.startsWith(q)) score = 300 + q.length;
+            if (score > bestScore) { bestScore = score; best = app; }
+          }
+        }
+        return best;
+      }
+
+      function deviceAppTarget(app) {
+        if (!app) return '';
+        const platform = detectDevicePlatform();
+        if (platform === 'ios') return app.ios || app.web || '';
+        if (platform === 'android') {
+          if (app.uri) return app.uri;
+          if (app.pkg) {
+            let scheme = app.scheme || '';
+            let data = app.data;
+            if (!scheme && app.web) {
+              try {
+                const u = new URL(app.web);
+                scheme = u.protocol.replace(':', '');
+                if (data === undefined) data = `${u.host}${u.pathname === '/' ? '' : u.pathname}${u.search}`;
+              } catch (err) {
+                return app.web || '';
+              }
+            }
+            if (!scheme) return app.web || '';
+            const fallback = app.web ? `S.browser_fallback_url=${encodeURIComponent(app.web)};` : '';
+            return `intent://${data == null ? '' : data}#Intent;scheme=${scheme};package=${app.pkg};${fallback}end`;
+          }
+          return app.web || '';
+        }
+        return app.web || '';
+      }
+
+      function normalizeDeviceUrl(raw) {
+        let url = String(raw || '').trim().replace(/^[<"']+|[>"']+$/g, '');
+        if (!url) return '';
+        if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) {
+          const looksHost = /^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:[/?#].*)?$/i.test(url)
+            || /^localhost(?::\d+)?(?:[/?#].*)?$/i.test(url);
+          if (!looksHost) return '';
+          url = `https://${url}`;
+        }
+        return /^(https?|mailto|tel|sms):/i.test(url) ? url : '';
+      }
+
+      function googleSearchUrl(query) {
+        return `https://www.google.com/search?q=${encodeURIComponent(String(query || '').trim())}`;
+      }
+
+      function storeSearchUrl(name) {
+        const q = encodeURIComponent(String(name || '').trim());
+        const platform = detectDevicePlatform();
+        if (platform === 'ios') return `https://apps.apple.com/search?term=${q}`;
+        if (platform === 'android') return `https://play.google.com/store/search?q=${q}&c=apps`;
+        return googleSearchUrl(`${name} app`);
+      }
+
+      function directiveAction(kind, value) {
+        const k = String(kind || '').toLowerCase();
+        const val = String(value || '').trim();
+        if (!val) return null;
+        if (k === 'open' || k === 'url' || k === 'open_url') {
+          const direct = normalizeDeviceUrl(val);
+          if (direct) return { kind: 'url', label: 'OPEN LINK', target: direct, auto: true };
+          if (k !== 'open') return null;
+        }
+        if (k === 'open_app' || k === 'open' || k === 'launch' || k === 'start') {
+          const app = resolveDeviceApp(val);
+          if (app) return { kind: 'open_app', label: `OPEN ${upperText(app.name)}`, target: deviceAppTarget(app), appId: app.id, appName: app.name, auto: true };
+          return { kind: 'search', label: `FIND ${upperText(clipText(val, 24))}`, target: storeSearchUrl(val), auto: false, unknownApp: val };
+        }
+        if (k === 'google' || k === 'search' || k === 'open_search' || k === 'browser_search') {
+          return { kind: 'search', label: `SEARCH ${upperText(clipText(val, 26))}`, target: googleSearchUrl(val), auto: true };
+        }
+        return null;
+      }
+
+      function parseStandaloneDirectives(raw) {
+        const text = String(raw ?? '');
+        const actions = [];
+        const push = (kind, val) => { const action = directiveAction(kind, val); if (action) actions.push(action); };
+        const reAct = /\[\[\s*act\s*:\s*([a-z_]+)\s*(?::\s*([^\]]*?))?\s*\]\]/gi;
+        const reShort = /\[\[\s*(open_app|open_url|url|google|search|open|launch|start)\s*:\s*([^\]]*?)\s*\]\]/gi;
+        let m;
+        while ((m = reAct.exec(text))) push(m[1], m[2]);
+        while ((m = reShort.exec(text))) push(m[1], m[2]);
+        reAct.lastIndex = 0;
+        reShort.lastIndex = 0;
+        const clean = text
+          .replace(reAct, '')
+          .replace(reShort, '')
+          .replace(/[ \t]+\n/g, '\n')
+          .replace(/[ \t]{2,}/g, ' ')
+          .replace(/\n{3,}/g, '\n\n')
+          .trim();
+        return { clean, actions };
+      }
+
+      function defaultDeviceReply(actions) {
+        const list = Array.isArray(actions) ? actions : [];
+        const names = [];
+        for (const action of list) {
+          if (action && action.kind === 'open_app' && action.appName && !names.includes(action.appName)) names.push(action.appName);
+        }
+        if (names.length === 1) return `Opening ${names[0]}, Sir.`;
+        if (names.length > 1) {
+          return names.length <= 3
+            ? `Opening ${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}, Sir.`
+            : `Opening ${names[0]} and ${names.length - 1} more apps, Sir.`;
+        }
+        const unknown = list.find((action) => action && action.unknownApp);
+        if (unknown) return `I don't have a direct launcher for “${unknown.unknownApp}”, Sir. Tap FIND to search for it on this phone.`;
+        if (list.some((action) => action && action.kind === 'search')) return 'Searching the web, Sir.';
+        return 'Opening that link, Sir.';
+      }
+
+      function setDeviceActions(actions) {
+        deviceActionsState.actions = Array.isArray(actions) ? actions.filter((action) => action && action.target).slice(0, 6) : [];
+        if (!deviceActionsEl) return;
+        deviceActionsEl.textContent = '';
+        for (const action of deviceActionsState.actions) {
+          const a = document.createElement('a');
+          a.className = 'device-action';
+          a.href = action.target;
+          a.textContent = action.label || 'OPEN';
+          a.dataset.kind = action.kind || 'url';
+          if (/^https?:/i.test(action.target)) {
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+          }
+          deviceActionsEl.appendChild(a);
+        }
+        deviceActionsEl.hidden = deviceActionsState.actions.length === 0;
+      }
+
+      function clearDeviceActions() {
+        setDeviceActions([]);
+      }
+
+      function launchDeviceAction(action) {
+        // A real anchor click is the most compatible way to hand an intent:// / custom scheme to Android.
+        if (!action || !action.target) return false;
+        try {
+          const a = document.createElement('a');
+          a.href = action.target;
+          a.style.display = 'none';
+          a.dataset.jarvisAuto = '1';
+          if (/^https?:/i.test(action.target)) {
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+          }
+          document.body.appendChild(a);
+          a.click();
+          window.setTimeout(() => { try { a.remove(); } catch (err) { /* ignore */ } }, 2000);
+          return true;
+        } catch (err) {
+          return false;
+        }
+      }
+
+      function presentDeviceActions(actions, opts) {
+        const list = (Array.isArray(actions) ? actions : []).filter((action) => action && action.target);
+        setDeviceActions(list);
+        if (!list.length) return list;
+        const auto = !opts || opts.auto !== false;
+        if (auto) {
+          const first = list.find((action) => action.auto !== false);
+          if (first) launchDeviceAction(first);
+        }
+        return list;
+      }
+
+      function splitDeviceAppList(rest) {
+        return String(rest || '').split(/\s*(?:,|;|\band\b|\bthen\b|\+)\s*/i).map((part) => part.trim()).filter(Boolean);
+      }
+
+      function isGenericAppPhrase(part) {
+        const p = normalizeDeviceAppName(part);
+        if (!p) return true;
+        if (/^(?:other|some|more|the other|my other|another|a few|all(?: the)?|the rest|rest|etc)$/.test(p)) return true;
+        if (/^(?:other|some|more|another|other installed|installed|your|my)\s+(?:apps?|applications?)$/.test(p)) return true;
+        return /^(?:apps?|applications?)$/.test(p);
+      }
+
+      function standaloneDeviceCommand(text) {
+        // "Open TikTok", "open YouTube and Spotify", "go to example.com" are handled locally on the phone:
+        // no cloud round trip, works with no API key, and never misreports a PC action.
+        let raw = String(text || '').replace(/\u2019/g, "'").replace(/\s+/g, ' ').trim();
+        if (!raw) return null;
+        raw = raw
+          .replace(/^(?:(?:hey|ok|okay|so)\s+)?(?:jarvis[,\s]+)?(?:please\s+)?/i, '')
+          .replace(/\s+please[?!.]*$/i, '')
+          .replace(/[?!.]+$/g, '')
+          .trim();
+        if (!raw) return null;
+        const openMatch = /^(?:open|launch|start|run|fire up)\s+(.+)$/i.exec(raw);
+        if (openMatch) {
+          const rest = openMatch[1].trim().replace(/^(?:the|my)\s+/i, '');
+          const url = normalizeDeviceUrl(rest);
+          if (url) return { reply: 'Opening that link, Sir.', actions: [{ kind: 'url', label: 'OPEN LINK', target: url, auto: true }] };
+          const apps = [];
+          const unknown = [];
+          for (const part of splitDeviceAppList(rest)) {
+            if (isGenericAppPhrase(part)) continue;
+            const app = resolveDeviceApp(part);
+            if (app) { if (!apps.includes(app)) apps.push(app); }
+            else unknown.push(part);
+          }
+          if (apps.length && !unknown.length) {
+            const names = apps.map((app) => app.name);
+            const reply = names.length === 1 ? `Opening ${names[0]}, Sir.`
+              : names.length <= 3 ? `Opening ${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}, Sir.`
+              : `Opening ${names[0]} and ${names.length - 1} more apps, Sir.`;
+            return {
+              reply,
+              actions: apps.map((app) => ({
+                kind: 'open_app', label: `OPEN ${upperText(app.name)}`, target: deviceAppTarget(app), appId: app.id, appName: app.name, auto: true,
+              })),
+            };
+          }
+          return null;
+        }
+        const visitMatch = /^(?:go to|visit|browse to)\s+(.+)$/i.exec(raw);
+        if (visitMatch) {
+          const url = normalizeDeviceUrl(visitMatch[1]);
+          if (url) return { reply: 'Opening that link, Sir.', actions: [{ kind: 'url', label: 'OPEN LINK', target: url, auto: true }] };
+          const app = resolveDeviceApp(visitMatch[1]);
+          if (app) return { reply: `Opening ${app.name}, Sir.`, actions: [{ kind: 'open_app', label: `OPEN ${upperText(app.name)}`, target: deviceAppTarget(app), appId: app.id, appName: app.name, auto: true }] };
+          return null;
+        }
+        const googleMatch = /^(?:google|search google for)\s+(.+)$/i.exec(raw);
+        if (googleMatch) {
+          const query = googleMatch[1].replace(/^["']+|["']+$/g, '').trim();
+          if (!query) return null;
+          return { reply: `Searching the web for ${clipText(query, 48)}, Sir.`, actions: [{ kind: 'search', label: `SEARCH ${upperText(clipText(query, 26))}`, target: googleSearchUrl(query), auto: true }] };
+        }
+        return null;
       }
 
       function lsGet(key) {
@@ -4779,21 +5156,45 @@
           return { ok: false, reply: '', reason: reason || 'cloud', error: line };
         };
         const finish = (reply, meta) => {
-          const shown = displayReply(reply);
-          pushLiveFeed(`JARVIS // ${clipText(reply.replace(/\s+/g, ' '), 84)}`);
+          const parsed = parseStandaloneDirectives(reply);
+          const cleanReply = parsed.clean || (parsed.actions.length ? defaultDeviceReply(parsed.actions) : String(reply ?? '').trim());
+          if (parsed.actions.length) {
+            presentDeviceActions(parsed.actions, { auto: true });
+            for (const action of parsed.actions) {
+              if (action.unknownApp) pushLiveFeed(`LAUNCHER // NO DIRECT MATCH FOR “${clipText(action.unknownApp, 32)}” — TAP ${action.label}`);
+            }
+          }
+          const shown = displayReply(cleanReply);
+          pushLiveFeed(`JARVIS // ${clipText(cleanReply.replace(/\s+/g, ' '), 84)}`);
           if (speak) {
-            speakReply(reply, shown);
+            speakReply(cleanReply, shown);
           } else {
             flashCaption(shown, 14000);
             if (alertState.level === 'none' && !micActive) setState('idle');
           }
           return {
-            ok: true, reply,
+            ok: true, reply: cleanReply,
             engine: (meta && meta.engine) || 'openrouter-standalone',
             provider: (meta && meta.provider) || 'openrouter',
             ...(meta || {}),
+            ...(parsed.actions.length ? {
+              actions: parsed.actions.map((action) => ({
+                kind: action.kind, label: action.label, target: action.target,
+                appId: action.appId || '', appName: action.appName || '',
+              })),
+            } : {}),
           };
         };
+
+        // "Open TikTok" / "open youtube.com" commands launch on this device without a cloud round trip.
+        const deviceCommand = standaloneDeviceCommand(text);
+        if (deviceCommand) {
+          standalone.history.push({ role: 'user', content: text }, { role: 'assistant', content: deviceCommand.reply });
+          if (standalone.history.length > 12) standalone.history = standalone.history.slice(-12);
+          standalone.turnCount += 1;
+          presentDeviceActions(deviceCommand.actions, { auto: true });
+          return finish(deviceCommand.reply, { local: true, localKind: 'device', engine: 'device-launcher', provider: 'device', model: 'device-launcher', source });
+        }
 
         // Local clock questions ("what time is it", "what's the date") work entirely on the phone.
         const clockAnswer = standaloneClockReply(text);
@@ -4897,7 +5298,9 @@
             aborted ? 'timeout' : 'network',
           );
         }
-        standalone.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply });
+        const parsedReply = parseStandaloneDirectives(reply);
+        const historyReply = parsedReply.clean || (parsedReply.actions.length ? defaultDeviceReply(parsedReply.actions) : reply);
+        standalone.history.push({ role: 'user', content: text }, { role: 'assistant', content: historyReply });
         if (standalone.history.length > 12) standalone.history = standalone.history.slice(-12);
         standalone.turnCount += 1;
         return finish(reply, { model: standalone.modelReply || standalone.model, source });
@@ -4907,6 +5310,7 @@
         const text = String(rawText ?? '').replace(/\s+/g, ' ').trim();
         if (!text) return { ok: false, reply: '', reason: 'empty' };
         if (voiceBridge.busy) return { ok: false, reply: '', reason: 'busy' };
+        clearDeviceActions();
         const options = opts && typeof opts === 'object' ? opts : {};
         const source = options.source === 'chat' ? 'chat' : 'voice';
         const speak = options.speak !== false;
@@ -4915,13 +5319,14 @@
         // Standalone route = no laptop host (public PWA site, local file, or host link went away).
         const standaloneRoute = !useHttp || (!live.online && !linkConnected);
         const clockAnswer = standaloneRoute ? standaloneClockReply(text) : null;
-        if (!useHttp && !cloudReady && !clockAnswer) {
+        const deviceAnswer = standaloneRoute ? standaloneDeviceCommand(text) : null;
+        if (!useHttp && !cloudReady && !clockAnswer && !deviceAnswer) {
           flashCaption('VOICE LINK OFFLINE // OPEN THE HUD FROM THE JARVIS SERVER TO ASK BY VOICE', 5200);
           return { ok: false, reply: '', reason: 'offline' };
         }
         // Phone standalone with no OpenRouter key yet: ask for the key instead of requesting /api/chat
-        // from a static host (which would only produce an ugly HTTP 404). Local clock answers still work.
-        if (standaloneRoute && !cloudReady && !clockAnswer) {
+        // from a static host (which would only produce an ugly HTTP 404). Local clock and launcher work too.
+        if (standaloneRoute && !cloudReady && !clockAnswer && !deviceAnswer) {
           if (live.pairRequired) {
             openLinkPanel(false);
             flashCaption('PAIRING REQUIRED // SCAN THE QR IN THE DESKTOP PAIR PANEL OR OPEN ITS PAIRING LINK', 6500);
@@ -4944,7 +5349,7 @@
         try {
           // Phone standalone: backend not linked (or no server at all). Local clock answers need no key;
           // otherwise a device key routes the turn straight to OpenRouter.
-          if (clockAnswer || (cloudReady && standaloneRoute)) {
+          if (clockAnswer || deviceAnswer || (cloudReady && standaloneRoute)) {
             return await runStandaloneTurn(text, { turn, speak, source, signal });
           }
           // Host backend first when the laptop is online: full PC capabilities, tools, memory and host TTS.
@@ -4960,7 +5365,15 @@
             const data = await res.json().catch(() => null);
             if (turn !== voiceBridge.turnSeq) return { ok: false, reply: '', reason: 'superseded' };
             if (res.ok && data && data.ok && data.content) {
-              const reply = String(data.content).trim();
+              const rawReply = String(data.content).trim();
+              const parsedHost = parseStandaloneDirectives(rawReply);
+              const reply = parsedHost.clean || (parsedHost.actions.length ? defaultDeviceReply(parsedHost.actions) : rawReply);
+              if (parsedHost.actions.length) {
+                presentDeviceActions(parsedHost.actions, { auto: true });
+                for (const action of parsedHost.actions) {
+                  if (action.unknownApp) pushLiveFeed(`LAUNCHER // NO DIRECT MATCH FOR “${clipText(action.unknownApp, 32)}” — TAP ${action.label}`);
+                }
+              }
               const shown = displayReply(reply);
               pushLiveFeed(`JARVIS // ${clipText(reply.replace(/\s+/g, ' '), 84)}`);
               if (speak) {
@@ -4969,7 +5382,15 @@
                 flashCaption(shown, 14000);
                 if (alertState.level === 'none' && !micActive) setState('idle');
               }
-              return { ok: true, reply, engine: data.engine || '', provider: data.provider || '' };
+              return {
+                ok: true, reply, engine: data.engine || '', provider: data.provider || '',
+                ...(parsedHost.actions.length ? {
+                  actions: parsedHost.actions.map((action) => ({
+                    kind: action.kind, label: action.label, target: action.target,
+                    appId: action.appId || '', appName: action.appName || '',
+                  })),
+                } : {}),
+              };
             }
             hostIssue = data && (data.reason || data.error) ? String(data.reason || data.error) : `HTTP ${res.status}`;
             if (res.status === 401 || res.status === 403) {
@@ -5753,6 +6174,10 @@
         getPresentationSize,
         ask: (text, opts) => askJarvis(text, opts),
         stopSpeaking: () => stopSpeaking(),
+        resolveDeviceApp: (name) => {
+          const app = resolveDeviceApp(name);
+          return app ? { id: app.id, name: app.name, target: deviceAppTarget(app) } : null;
+        },
         refreshTelemetry: () => pollHealth(true),
         getTelemetry: () => {
           const h = live.health;
@@ -5789,6 +6214,10 @@
               research: Boolean(research.active && research.visible),
               turns: standalone.turnCount,
               fishDown: Date.now() < standalone.fishDownUntil,
+              devicePlatform: detectDevicePlatform(),
+              deviceActions: deviceActionsState.actions.map((action) => ({
+                kind: action.kind, label: action.label, target: action.target, appId: action.appId || '',
+              })),
             },
           };
         },
