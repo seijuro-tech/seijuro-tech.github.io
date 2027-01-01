@@ -111,13 +111,17 @@ self.addEventListener('fetch', (event) => {
           cachedShell().then(done).catch(() => done(new Response('Offline', { status: 503 })));
         }, 2500);
         fetch(req)
-          .then((res) => {
+          .then(async (res) => {
             clearTimeout(timer);
             if (res && res.ok) {
               const copy = res.clone();
               caches.open(VERSION).then((c) => c.put(cacheKey, copy)).catch(() => undefined);
+              done(res);
+              return;
             }
-            done(res);
+            // Non-OK answers (e.g. GitHub Pages 404 after a site goes private) must not replace the
+            // installed shell with an error page — keep launching from the cached HUD instead.
+            done(await cachedShell());
           })
           .catch(async () => {
             clearTimeout(timer);
