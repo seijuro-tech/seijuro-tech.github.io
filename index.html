@@ -7098,6 +7098,7 @@
           spatial.source = source;
           spatial.lastSource = source;
         }
+        if (key !== 'standby' && standalone.panelOpen) closeLinkPanel();
         app.dataset.view = key;
         if (key === 'standby') {
           spatial.transition = null;
@@ -7150,6 +7151,7 @@
       }
 
       function flyToMap(input) {
+        if (standalone.panelOpen) closeLinkPanel();
         const src = input && typeof input === 'object' ? input : {};
         const source = normalizeText(src.source || 'api', 24) || 'api';
         const prev = spatial.mode;
@@ -9869,7 +9871,7 @@
         if (!isPhoneLikeDevice()) return;
         standalone.offlineTimer = window.setTimeout(() => {
           standalone.offlineTimer = 0;
-          if (live.online || standalone.key || standalone.panelOpen) return;
+          if (live.online || standalone.key || standalone.panelOpen || spatial.mode !== 'standby') return;
           standalone.autoPrompted = true;
           openLinkPanel(true);
           flashCaption('LAPTOP OFFLINE // ADD AN API KEY ON THIS DEVICE FOR STANDALONE MODE', 6000);
