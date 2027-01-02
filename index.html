@@ -6640,6 +6640,1446 @@
         ctx.fillRect(0, h - Math.min(200, h * 0.30), w, Math.min(200, h * 0.30));
       }
 
+      // ── 3D city view: tilted live satellite ground + extruded OSM buildings ──
+      // City zoom (>= 11.9) tilts a WebGL camera toward the horizon, lays live
+      // Esri World Imagery ground tiles at y=0 and extrudes real OpenStreetMap
+      // building footprints with heights from the VersaTiles z14 `buildings`
+      // layer. Offline or blocked tiles fall back to the flat 2D map.
+      const SPATIAL_CITY3D_MIN_ZOOM = 10.95;
+      const SPATIAL_CITY3D_TILE_ZOOM = 14;
+      const SPATIAL_CITY3D_TILE_URL = 'https://tiles.versatiles.org/tiles/osm/14';
+      const SPATIAL_CITY3D_MERC_R = 6378137 * Math.PI;
+      const SPATIAL_CITY3D_WORLD_M = SPATIAL_CITY3D_MERC_R * 2;
+      const SPATIAL_CITY3D_TILE_M = SPATIAL_CITY3D_WORLD_M / (1 << SPATIAL_CITY3D_TILE_ZOOM);
+      const SPATIAL_CITY3D_ATTRIBUTION = 'IMAGERY © ESRI, MAXAR, EARTHSTAR GEOGRAPHICS · 3D BUILDINGS © OPENSTREETMAP';
+      const SPATIAL_CITY3D_PALETTE = [
+        [0.64, 0.67, 0.69], [0.74, 0.72, 0.67], [0.56, 0.63, 0.70], [0.78, 0.80, 0.81],
+        [0.69, 0.60, 0.51], [0.52, 0.58, 0.62], [0.72, 0.63, 0.57], [0.47, 0.57, 0.64],
+      ];
+      const SPATIAL_CITY3D_LIGHT = (() => {
+        const x = -0.60, y = 0.70, z = 0.39;
+        const l = Math.hypot(x, y, z);
+        return [x / l, y / l, z / l];
+      })();
+      const SPATIAL_CITY3D_FOG = [0.50, 0.61, 0.72];
+      const SPATIAL_CITY3D_BASE_COLOR = [0.20, 0.27, 0.34];
+      const SPATIAL_CITY3D_TEXT = (() => {
+        try { return typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null; } catch (err) { return null; }
+      })();
+      const spatialCity3d = {
+        gl: null, canvas: null, glFailed: false, glGen: 0,
+        progGround: null, progBase: null, progShadow: null, progBld: null,
+        unitBuf: null, baseBuf: null, aniso: null, anisoMax: 1,
+        tiles: new Map(), queue: [], active: 0, maxActive: 6, maxCache: 26,
+        loadedTotal: 0, failedTotal: 0, failed: false, failedAt: 0,
+        version: 0, frameValid: false, frameKey: '', lastCamKey: '',
+        ramp: 0, target: 0, eligible: false, lastAt: 0,
+        grid: { list: [], loaded: 0, total: 0, failed: 0, buildings: 0, loading: false },
+        groundList: [], groundTileZoom: 0, groundLoadedSig: '',
+        texSet: new Map(), probeCanvas: null, probeCtx: null,
+        lastStats: {
+          active: false, drawn: 0, groundDrawn: 0, groundTotal: 0, tilesLoaded: 0, tilesTotal: 0,
+          tilesFailed: 0, buildings: 0, groundTileZoom: 0, pitch: 50, fov: 42, zoom3d: 13.5, currentGrid: false,
+        },
+      };
+
+      function spatialCity3dEffectiveZoom(zoom) {
+        return clamp((Number(zoom) || 0) + 1.68, 13.45, 16.45);
+      }
+      function spatialCity3dShifted() {
+        const st = spatialCity3d;
+        return Boolean(st && st.eligible && st.ramp >= 0.5 && spatial.mode === 'map');
+      }
+      function spatialCity3dCameraFor(cam, w, h) {
+        const zoom = clamp(Number(cam && cam.zoom) || 0, 0, SPATIAL_WORLD_MAX_ZOOM);
+        const lat = clamp(Number(cam && cam.center && cam.center[1]) || 0, -72, 72);
+        const cosLat = Math.max(0.2, Math.cos(lat * Math.PI / 180));
+        const aspect = w / Math.max(1, h);
+        const portrait = aspect < 0.82;
+        const fovDeg = portrait ? 58 : (aspect < 1.25 ? 48 : 42);
+        const pitchDeg = portrait ? 48 : 50;
+        const z3 = spatialCity3dEffectiveZoom(zoom);
+        const mpp = 156543.03392 * cosLat / Math.pow(2, z3);
+        const tanHalf = Math.tan(fovDeg * Math.PI / 360);
+        const L = (h * 0.5) * mpp / tanHalf;
+        const pitchRad = pitchDeg * Math.PI / 180;
+        const H = L * Math.sin(pitchRad);
+        const D = L * Math.cos(pitchRad);
+        const near = Math.max(1.2, L * 0.016);
+        const far = Math.max(4000, L * 8.5);
+        return {
+          zoom, lat, cosLat, aspect, portrait, fovDeg, fovRad: fovDeg * Math.PI / 180,
+          pitchDeg, pitchRad, z3, mpp, tanHalf, L, H, D, near, far,
+          fogNear: L * 1.04,
+          fogFar: L * 1.86,
+        };
+      }
+      function spatialCity3dRayGround(nx, ny, info) {
+        const tx = nx * info.aspect * info.tanHalf;
+        const ty = ny * info.tanHalf;
+        const dx = tx;
+        const dy = -Math.sin(info.pitchRad) + ty * Math.cos(info.pitchRad);
+        const dz = -Math.cos(info.pitchRad) - ty * Math.sin(info.pitchRad);
+        if (dy >= -1e-4) return null;
+        const t = -info.H / dy;
+        if (!Number.isFinite(t) || t <= 0) return null;
+        return { x: dx * t, z: info.D + dz * t };
+      }
+      function spatialMercXFromLng(lng) { return (Number(lng) / 180) * SPATIAL_CITY3D_MERC_R; }
+      function spatialMercYFromLat(lat) {
+        const r = clamp(Number(lat) || 0, -85.0511, 85.0511) * Math.PI / 180;
+        return Math.log(Math.tan(Math.PI / 4 + r / 2)) * 6378137;
+      }
+      function spatialLngFromMercX(x) { return (x / SPATIAL_CITY3D_MERC_R) * 180; }
+      function spatialLatFromMercYN(y) { return (2 * Math.atan(Math.exp(y / 6378137)) - Math.PI / 2) * 180 / Math.PI; }
+      function spatialCity3dPerspective(fovRad, aspect, near, far) {
+        const f = 1 / Math.tan(fovRad / 2);
+        const nf = 1 / (near - far);
+        return new Float32Array([
+          f / aspect, 0, 0, 0,
+          0, f, 0, 0,
+          0, 0, (far + near) * nf, -1,
+          0, 0, 2 * far * near * nf, 0,
+        ]);
+      }
+      function spatialCity3dLookAt(eye, target, up) {
+        const fx = target[0] - eye[0], fy = target[1] - eye[1], fz = target[2] - eye[2];
+        const fl = Math.hypot(fx, fy, fz) || 1;
+        const f = [fx / fl, fy / fl, fz / fl];
+        let sx = f[1] * up[2] - f[2] * up[1];
+        let sy = f[2] * up[0] - f[0] * up[2];
+        let sz = f[0] * up[1] - f[1] * up[0];
+        const sl = Math.hypot(sx, sy, sz) || 1;
+        sx /= sl; sy /= sl; sz /= sl;
+        const ux = sy * f[2] - sz * f[1];
+        const uy = sz * f[0] - sx * f[2];
+        const uz = sx * f[1] - sy * f[0];
+        return new Float32Array([
+          sx, ux, -f[0], 0,
+          sy, uy, -f[1], 0,
+          sz, uz, -f[2], 0,
+          -(sx * eye[0] + sy * eye[1] + sz * eye[2]),
+          -(ux * eye[0] + uy * eye[1] + uz * eye[2]),
+          (f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2]),
+          1,
+        ]);
+      }
+      function spatialCity3dMulMat(a, b) {
+        const o = new Float32Array(16);
+        for (let c = 0; c < 4; c += 1) {
+          for (let r = 0; r < 4; r += 1) {
+            o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+          }
+        }
+        return o;
+      }
+      function spatialCity3dProject(lng, lat, info, cxM, cyM, w, h) {
+        const x = (spatialMercXFromLng(lng) - cxM) * info.cosLat;
+        const z = -(spatialMercYFromLat(lat) - cyM) * info.cosLat;
+        const rx = x;
+        const ry = (-info.H) * Math.cos(info.pitchRad) - (z - info.D) * Math.sin(info.pitchRad);
+        const rz = info.H * Math.sin(info.pitchRad) - (z - info.D) * Math.cos(info.pitchRad);
+        if (rz <= info.near) return null;
+        const nx = rx / (rz * info.tanHalf * info.aspect);
+        const ny = ry / (rz * info.tanHalf);
+        const px = (nx * 0.5 + 0.5) * w;
+        const py = (0.5 - ny * 0.5) * h;
+        return { x: px, y: py, depth: rz, visible: nx > -1.15 && nx < 1.15 && ny > -1.15 && ny < 1.15 };
+      }
+
+      // ── Minimal Mapbox Vector Tile (protobuf) reader for the buildings layer ──
+      function spatialMvtVarint(buf, st) {
+        let val = 0, shift = 0;
+        while (st.p < buf.length) {
+          const b = buf[st.p++];
+          val += (b & 0x7f) * Math.pow(2, shift);
+          if (b < 0x80) break;
+          shift += 7;
+          if (shift > 56) break;
+        }
+        return val;
+      }
+      function spatialMvtZigzag(v) { return (v % 2 === 1 ? -1 : 1) * Math.floor(v / 2); }
+      function spatialMvtSkip(buf, st, wire, end) {
+        const lim = end === undefined ? buf.length : end;
+        if (wire === 0) { spatialMvtVarint(buf, st); return; }
+        if (wire === 1) { st.p = Math.min(lim, st.p + 8); return; }
+        if (wire === 2) { const len = spatialMvtVarint(buf, st); st.p = Math.min(lim, st.p + len); return; }
+        if (wire === 5) { st.p = Math.min(lim, st.p + 4); return; }
+        st.p = lim;
+      }
+      function spatialMvtString(buf, a, b) {
+        if (!SPATIAL_CITY3D_TEXT) return '';
+        try { return SPATIAL_CITY3D_TEXT.decode(buf.subarray(a, b)); } catch (err) { return ''; }
+      }
+      function spatialMvtValue(buf, s, e) {
+        const st = { p: s };
+        let out = null;
+        while (st.p < e) {
+          const tag = spatialMvtVarint(buf, st);
+          const f = Math.floor(tag / 8), w = tag & 7;
+          if (w === 0) {
+            const v = spatialMvtVarint(buf, st);
+            if (f === 4 || f === 5) out = v;
+            else if (f === 6) out = spatialMvtZigzag(v);
+            else if (f === 7) out = Boolean(v);
+            else out = v;
+          } else if (w === 2) {
+            const len = spatialMvtVarint(buf, st);
+            const a = st.p, b = Math.min(e, a + len);
+            st.p = b;
+            out = f === 1 ? spatialMvtString(buf, a, b) : null;
+          } else if (w === 5) {
+            if (st.p + 4 <= e) { out = new DataView(buf.buffer, buf.byteOffset + st.p, 4).getFloat32(0, true); st.p += 4; } else st.p = e;
+          } else if (w === 1) {
+            if (st.p + 8 <= e) { out = new DataView(buf.buffer, buf.byteOffset + st.p, 8).getFloat64(0, true); st.p += 8; } else st.p = e;
+          } else break;
+        }
+        return out;
+      }
+      function spatialMvtRings(geom) {
+        const rings = [];
+        let i = 0, x = 0, y = 0, ring = null;
+        const rd = () => { const st = { p: i }; const v = spatialMvtVarint(geom, st); i = st.p; return v; };
+        while (i < geom.length) {
+          const cmdInt = rd();
+          const cmd = cmdInt & 7, count = Math.floor(cmdInt / 8);
+          if (count <= 0 && cmd !== 7) break;
+          if (cmd === 1) {
+            for (let k = 0; k < count; k += 1) {
+              x += spatialMvtZigzag(rd());
+              y += spatialMvtZigzag(rd());
+              if (ring && ring.length >= 3) rings.push(ring);
+              ring = [[x, y]];
+            }
+          } else if (cmd === 2) {
+            if (!ring) ring = [];
+            for (let k = 0; k < count; k += 1) {
+              x += spatialMvtZigzag(rd());
+              y += spatialMvtZigzag(rd());
+              ring.push([x, y]);
+            }
+          } else if (cmd === 7) {
+            if (ring && ring.length >= 3) rings.push(ring);
+            ring = null;
+          } else break;
+        }
+        if (ring && ring.length >= 3) rings.push(ring);
+        return rings;
+      }
+      function spatialMvtTruthy(v) {
+        if (v === true || v === 1) return true;
+        if (typeof v === 'string') return v === 'true' || v === '1' || v === 'yes';
+        return false;
+      }
+      function spatialMvtParseTile(buffer) {
+        const buf = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+        const len = buf.length;
+        let p = 0;
+        while (p < len) {
+          const st = { p };
+          const tag = spatialMvtVarint(buf, st);
+          const field = Math.floor(tag / 8), wire = tag & 7;
+          p = st.p;
+          if (wire !== 2) { spatialMvtSkip(buf, st, wire, len); p = st.p; continue; }
+          const l = spatialMvtVarint(buf, st);
+          const s = st.p, e = Math.min(len, s + l);
+          p = e;
+          if (field !== 3) continue;
+          // Peek layer name first so non-building layers are skipped cheaply.
+          let name = '', q = s, extent = 4096;
+          while (q < e) {
+            const st2 = { p: q };
+            const t2 = spatialMvtVarint(buf, st2);
+            const f2 = Math.floor(t2 / 8), w2 = t2 & 7;
+            q = st2.p;
+            if (w2 === 2) {
+              const l2 = spatialMvtVarint(buf, st2);
+              const a2 = st2.p, b2 = Math.min(e, a2 + l2);
+              q = b2;
+              if (f2 === 1) name = spatialMvtString(buf, a2, b2);
+            } else if (w2 === 0) {
+              const v2 = spatialMvtVarint(buf, st2);
+              q = st2.p;
+              if (f2 === 5) extent = v2 || 4096;
+            } else spatialMvtSkip(buf, st2, w2, e), q = st2.p;
+          }
+          if (name !== 'buildings') continue;
+          const keys = [], values = [], rawFeatures = [];
+          q = s;
+          while (q < e) {
+            const st2 = { p: q };
+            const t2 = spatialMvtVarint(buf, st2);
+            const f2 = Math.floor(t2 / 8), w2 = t2 & 7;
+            q = st2.p;
+            if (w2 === 0) { const v2 = spatialMvtVarint(buf, st2); q = st2.p; if (f2 === 5) extent = v2 || 4096; }
+            else if (w2 === 2) {
+              const l2 = spatialMvtVarint(buf, st2);
+              const a2 = st2.p, b2 = Math.min(e, a2 + l2);
+              q = b2;
+              if (f2 === 2) rawFeatures.push([a2, b2]);
+              else if (f2 === 3) keys.push(spatialMvtString(buf, a2, b2));
+              else if (f2 === 4) values.push(spatialMvtValue(buf, a2, b2));
+            } else spatialMvtSkip(buf, st2, w2, e), q = st2.p;
+          }
+          const features = [];
+          for (let ri = 0; ri < rawFeatures.length; ri += 1) {
+            const fs = rawFeatures[ri][0], fe = rawFeatures[ri][1];
+            let tags = [], geom = null, ftype = 0, fp = fs;
+            while (fp < fe) {
+              const st2 = { p: fp };
+              const t2 = spatialMvtVarint(buf, st2);
+              const f2 = Math.floor(t2 / 8), w2 = t2 & 7;
+              fp = st2.p;
+              if (w2 === 0) { const v2 = spatialMvtVarint(buf, st2); fp = st2.p; if (f2 === 3) ftype = v2; }
+              else if (w2 === 2) {
+                const l2 = spatialMvtVarint(buf, st2);
+                const a2 = st2.p, b2 = Math.min(fe, a2 + l2);
+                fp = b2;
+                if (f2 === 2) {
+                  tags = [];
+                  const ts = { p: a2 };
+                  while (ts.p < b2) tags.push(spatialMvtVarint(buf, ts));
+                } else if (f2 === 4) geom = buf.subarray(a2, b2);
+              } else spatialMvtSkip(buf, st2, w2, fe), fp = st2.p;
+            }
+            if (ftype !== 3 || !geom || geom.length < 3) continue;
+            let height = NaN, hide = false, part = false;
+            for (let i = 0; i + 1 < tags.length; i += 2) {
+              const k = keys[tags[i]];
+              if (k !== 'height' && k !== 'hide_3d' && k !== 'part') continue;
+              const v = values[tags[i + 1]];
+              if (k === 'height') { const n = Number(v); if (Number.isFinite(n) && n > 0) height = n; }
+              else if (k === 'hide_3d') hide = spatialMvtTruthy(v);
+              else if (k === 'part') part = spatialMvtTruthy(v);
+            }
+            if (hide || part) continue;
+            const rings = spatialMvtRings(geom);
+            if (!rings.length) continue;
+            features.push({ rings, height });
+          }
+          return { extent, features };
+        }
+        return { extent: 4096, features: [] };
+      }
+
+      // ── Footprint cleanup, triangulation and per-tile geometry packing ───────
+      function spatialCity3dRingArea(ring) {
+        let a = 0;
+        for (let i = 0, j = ring.length - 1; i < ring.length; j = i, i += 1) a += ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
+        return a / 2;
+      }
+      function spatialCity3dHull(points) {
+        const pts = points.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+        if (pts.length <= 2) return pts;
+        const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+        const lower = [];
+        for (let i = 0; i < pts.length; i += 1) {
+          const p = pts[i];
+          while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 1e-9) lower.pop();
+          lower.push(p);
+        }
+        const upper = [];
+        for (let i = pts.length - 1; i >= 0; i -= 1) {
+          const p = pts[i];
+          while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 1e-9) upper.pop();
+          upper.push(p);
+        }
+        lower.pop(); upper.pop();
+        return lower.concat(upper);
+      }
+      function spatialCity3dSimplifyRing(raw) {
+        const pts = [];
+        for (let i = 0; i < raw.length; i += 1) {
+          const p = raw[i];
+          const q = pts[pts.length - 1];
+          if (q && Math.abs(q[0] - p[0]) < 1e-4 && Math.abs(q[1] - p[1]) < 1e-4) continue;
+          pts.push([p[0], p[1]]);
+        }
+        if (pts.length > 1) {
+          const f = pts[0], l = pts[pts.length - 1];
+          if (Math.abs(f[0] - l[0]) < 1e-4 && Math.abs(f[1] - l[1]) < 1e-4) pts.pop();
+        }
+        if (pts.length <= 3) return pts;
+        const clean = [];
+        const n = pts.length;
+        for (let i = 0; i < n; i += 1) {
+          const a = pts[(i + n - 1) % n], b = pts[i], c = pts[(i + 1) % n];
+          const cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+          const len = Math.hypot(c[0] - a[0], c[1] - a[1]) + 1e-6;
+          if (Math.abs(cross) / len > 0.06) clean.push(b);
+        }
+        const out = clean.length >= 3 ? clean : pts;
+        if (out.length > 12) {
+          const hull = spatialCity3dHull(out);
+          return hull.length >= 3 ? hull : out;
+        }
+        return out;
+      }
+      function spatialCity3dSeed(a, b) {
+        let h = (Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263)) | 0;
+        h = Math.imul(h ^ (h >>> 13), 1274126177);
+        h ^= h >>> 16;
+        return (h >>> 0) / 4294967296;
+      }
+      function spatialCity3dEarClip(ring) {
+        const n = ring.length;
+        if (n < 3) return [];
+        if (n === 3) return [[0, 1, 2]];
+        const idx = [];
+        for (let i = 0; i < n; i += 1) idx.push(i);
+        const area2 = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        const inTri = (p, a, b, c) => {
+          const d1 = area2(a, b, p), d2 = area2(b, c, p), d3 = area2(c, a, p);
+          return d1 >= -1e-7 && d2 >= -1e-7 && d3 >= -1e-7;
+        };
+        const tris = [];
+        let guard = 0;
+        while (idx.length > 3 && guard < n * n) {
+          guard += 1;
+          let clipped = false;
+          for (let i = 0; i < idx.length; i += 1) {
+            const ia = idx[(i + idx.length - 1) % idx.length], ib = idx[i], ic = idx[(i + 1) % idx.length];
+            const a = ring[ia], b = ring[ib], c = ring[ic];
+            if (area2(a, b, c) <= 1e-7) continue;
+            let has = false;
+            for (let k = 0; k < idx.length; k += 1) {
+              const ik = idx[k];
+              if (ik === ia || ik === ib || ik === ic) continue;
+              if (inTri(ring[ik], a, b, c)) { has = true; break; }
+            }
+            if (has) continue;
+            tris.push([ia, ib, ic]);
+            idx.splice(i, 1);
+            clipped = true;
+            break;
+          }
+          if (!clipped) break;
+        }
+        if (idx.length === 3) tris.push([idx[0], idx[1], idx[2]]);
+        else if (!tris.length && idx.length > 3) {
+          for (let i = 1; i < idx.length - 1; i += 1) tris.push([idx[0], idx[i], idx[i + 1]]);
+        }
+        return tris;
+      }
+      function spatialCity3dGrow(arr, need) {
+        if (need <= arr.length) return arr;
+        let n = arr.length || 1024;
+        while (n < need) n = Math.ceil(n * 1.6);
+        const out = new Float32Array(n);
+        out.set(arr);
+        return out;
+      }
+      function spatialCity3dExtractBuildings(layer, tileLat) {
+        const extent = layer.extent || 4096;
+        const unit = SPATIAL_CITY3D_TILE_M / extent;
+        const trueUnit = unit * Math.cos(clamp(tileLat, -72, 72) * Math.PI / 180);
+        const out = [];
+        for (let fi = 0; fi < layer.features.length; fi += 1) {
+          const feat = layer.features[fi];
+          const rings = feat.rings;
+          let ext = null;
+          if (rings.length === 1) ext = [rings[0]];
+          else {
+            const areas = rings.map(spatialCity3dRingArea);
+            const pos = [];
+            for (let i = 0; i < rings.length; i += 1) if (areas[i] > 0) pos.push(rings[i]);
+            if (pos.length) ext = pos;
+            else {
+              let best = 0;
+              for (let i = 1; i < areas.length; i += 1) if (Math.abs(areas[i]) > Math.abs(areas[best])) best = i;
+              ext = [rings[best]];
+            }
+          }
+          for (let ei = 0; ei < ext.length; ei += 1) {
+            const pts = spatialCity3dSimplifyRing(ext[ei]);
+            if (pts.length < 3) continue;
+            const areaTile = Math.abs(spatialCity3dRingArea(pts));
+            if (areaTile < 16) continue;
+            const areaM2 = areaTile * trueUnit * trueUnit;
+            // A single extruded block much bigger than ~45,000 m² is almost always
+            // an OSM superblock / complex polygon; rendering it as one slab wall
+            // looks wrong, so omit it and keep the satellite ground.
+            if (areaM2 > 46000) continue;
+            let cx = 0, cz = 0;
+            for (let k = 0; k < pts.length; k += 1) { cx += pts[k][0]; cz += pts[k][1]; }
+            cx /= pts.length; cz /= pts.length;
+            const hasH = Number.isFinite(feat.height) && feat.height > 0;
+            const seed = spatialCity3dSeed(Math.round(cx * 7 + fi * 3), Math.round(cz * 13 + areaTile * 0.01));
+            let h = hasH ? feat.height : (6 + Math.sqrt(Math.max(1, areaM2)) * 0.15 + seed * 5);
+            h = clamp(h, 3.2, 320);
+            let plausible = 10 + Math.sqrt(Math.max(1, areaM2)) * 8;
+            // Very large footprints are low-rise in reality; cap inherited tower heights.
+            if (areaM2 > 9000) plausible = Math.min(plausible, 16 + Math.sqrt(areaM2) * 0.42);
+            if (h > plausible) h = Math.max(4, plausible);
+            out.push({ pts, areaM2, h, seed, hasH });
+          }
+        }
+        return out;
+      }
+      function spatialCity3dBuildTileGeometry(layer, tileLat) {
+        const all = spatialCity3dExtractBuildings(layer, tileLat);
+        const vw = (spatial.view && spatial.view.width) || (typeof window !== 'undefined' && window.innerWidth) || 1440;
+        const mobile = vw <= 760;
+        const maxCount = mobile ? 540 : 820;
+        let list = all;
+        if (list.length > maxCount) {
+          list = list.slice().sort((a, b) => {
+            const sa = a.areaM2 * (a.hasH ? 1.55 : 1) * (0.35 + a.h / 45);
+            const sb = b.areaM2 * (b.hasH ? 1.55 : 1) * (0.35 + b.h / 45);
+            return sb - sa;
+          }).slice(0, maxCount);
+        }
+        const unit = SPATIAL_CITY3D_TILE_M / (layer.extent || 4096);
+        const half = SPATIAL_CITY3D_TILE_M * 0.5;
+        let main = new Float32Array(Math.max(4096, list.length * 420));
+        let mp = 0;
+        let shadow = new Float32Array(Math.max(2048, list.length * 60));
+        let sp = 0;
+        const sun = SPATIAL_CITY3D_LIGHT;
+        const shx = -sun[0] / sun[1], shz = -sun[2] / sun[1];
+        const pushV = (x, y, z, nx, nz, r, g, b, seed, kind, baseY, topY) => {
+          main[mp++] = x; main[mp++] = y; main[mp++] = z;
+          main[mp++] = nx; main[mp++] = nz;
+          main[mp++] = r; main[mp++] = g; main[mp++] = b;
+          main[mp++] = seed; main[mp++] = kind; main[mp++] = baseY; main[mp++] = topY;
+        };
+        for (let bi = 0; bi < list.length; bi += 1) {
+          const bld = list[bi];
+          const ring = bld.pts.map((p) => [p[0] * unit - half, p[1] * unit - half]);
+          if (spatialCity3dRingArea(ring) < 0) ring.reverse();
+          const n = ring.length;
+          main = spatialCity3dGrow(main, mp + (n * 9 + 24) * 12);
+          const col = SPATIAL_CITY3D_PALETTE[Math.floor(bld.seed * SPATIAL_CITY3D_PALETTE.length) % SPATIAL_CITY3D_PALETTE.length];
+          const vary = 0.9 + ((bld.seed * 97.13) % 1) * 0.2;
+          const rr = clamp(col[0] * vary, 0, 1), rg = clamp(col[1] * vary, 0, 1), rb = clamp(col[2] * vary, 0, 1);
+          const topY = bld.h, baseY = 0;
+          const tris = spatialCity3dEarClip(ring);
+          if (tris.length) {
+            for (let ti = 0; ti < tris.length; ti += 1) {
+              const t = tris[ti];
+              for (let k = 0; k < 3; k += 1) {
+                const p = ring[t[k]];
+                pushV(p[0], topY, p[1], 0, 0, rr, rg, rb, bld.seed, 1, baseY, topY);
+              }
+            }
+          } else {
+            for (let i = 1; i < n - 1; i += 1) {
+              for (const j of [0, i, i + 1]) {
+                const p = ring[j];
+                pushV(p[0], topY, p[1], 0, 0, rr, rg, rb, bld.seed, 1, baseY, topY);
+              }
+            }
+          }
+          for (let i = 0; i < n; i += 1) {
+            const a = ring[i], b = ring[(i + 1) % n];
+            const dx = b[0] - a[0], dz = b[1] - a[1];
+            const len = Math.hypot(dx, dz);
+            if (len < 0.05) continue;
+            const nx = dz / len, nz = -dx / len;
+            pushV(a[0], baseY, a[1], nx, nz, rr, rg, rb, bld.seed, 0, baseY, topY);
+            pushV(b[0], baseY, b[1], nx, nz, rr, rg, rb, bld.seed, 0, baseY, topY);
+            pushV(b[0], topY, b[1], nx, nz, rr, rg, rb, bld.seed, 0, baseY, topY);
+            pushV(a[0], baseY, a[1], nx, nz, rr, rg, rb, bld.seed, 0, baseY, topY);
+            pushV(b[0], topY, b[1], nx, nz, rr, rg, rb, bld.seed, 0, baseY, topY);
+            pushV(a[0], topY, a[1], nx, nz, rr, rg, rb, bld.seed, 0, baseY, topY);
+          }
+          if (topY > 7) {
+            const offX = shx * topY, offZ = shz * topY;
+            const pts2 = new Array(n * 2);
+            for (let i = 0; i < n; i += 1) {
+              pts2[i] = ring[i];
+              pts2[i + n] = [ring[i][0] + offX, ring[i][1] + offZ];
+            }
+            const hull = spatialCity3dHull(pts2);
+            if (hull.length >= 3) {
+              shadow = spatialCity3dGrow(shadow, sp + (hull.length - 2) * 6);
+              for (let i = 1; i < hull.length - 1; i += 1) {
+                shadow[sp++] = hull[0][0]; shadow[sp++] = hull[0][1];
+                shadow[sp++] = hull[i][0]; shadow[sp++] = hull[i][1];
+                shadow[sp++] = hull[i + 1][0]; shadow[sp++] = hull[i + 1][1];
+              }
+            }
+          }
+        }
+        return { main: main.subarray(0, mp), shadows: shadow.subarray(0, sp), buildings: list.length, total: all.length };
+      }
+
+      // ── VersaTiles z14 building-tile cache + fetch queue ─────────────────────
+      function spatialCity3dFreeTile(rec) {
+        if (!rec) return;
+        const gl = spatialCity3d.gl;
+        if (gl) {
+          try { if (rec.vboMain) gl.deleteBuffer(rec.vboMain); } catch (err) { /* ignore */ }
+          try { if (rec.vboShadow) gl.deleteBuffer(rec.vboShadow); } catch (err) { /* ignore */ }
+        }
+        rec.vboMain = null; rec.vboShadow = null; rec.glOwner = 0; rec.geom = null;
+      }
+      function spatialCity3dTrimTiles() {
+        const st = spatialCity3d;
+        if (st.tiles.size <= st.maxCache) return;
+        const now = Date.now();
+        const old = Array.from(st.tiles.values()).filter((r) => r.status === 'loaded' && now - r.used > 2500).sort((a, b) => a.used - b.used);
+        for (let i = 0; i < old.length; i += 1) {
+          if (st.tiles.size <= st.maxCache - 6) break;
+          spatialCity3dFreeTile(old[i]);
+          st.tiles.delete(old[i].key);
+        }
+      }
+      function spatialCity3dEnsure(x, y, prio) {
+        const st = spatialCity3d;
+        const z = SPATIAL_CITY3D_TILE_ZOOM, n = 1 << z;
+        const wx = ((x % n) + n) % n;
+        const wy = clamp(y, 0, n - 1);
+        const key = `${z}/${wx}/${wy}`;
+        let rec = st.tiles.get(key);
+        const now = Date.now();
+        if (!rec) {
+          rec = {
+            key, x: wx, y: wy, z, status: 'queued', buildings: 0, total: 0, geom: null,
+            prio: prio || 0, inQueue: false, queuedAt: now, fetchStarted: 0, fetchedAt: 0, failedAt: 0, used: now,
+            glOwner: 0, vboMain: null, vboShadow: null, vboCount: 0, vboShadowCount: 0,
+          };
+          st.tiles.set(key, rec);
+          spatialCity3dTrimTiles();
+        }
+        rec.used = now;
+        rec.prio = prio || 0;
+        if (rec.status === 'queued' && !rec.inQueue) {
+          rec.inQueue = true; rec.queuedAt = now;
+          st.queue.push(rec);
+          spatialCity3dPump();
+        } else if (rec.status === 'failed' && rec.failedAt && now - rec.failedAt > 60000) {
+          rec.status = 'queued'; rec.inQueue = true; rec.queuedAt = now;
+          st.queue.push(rec);
+          spatialCity3dPump();
+        }
+        return rec;
+      }
+      function spatialCity3dPump() {
+        const st = spatialCity3d;
+        if (typeof fetch !== 'function') return;
+        while (st.active < st.maxActive && st.queue.length) {
+          let best = -1, bestPrio = Infinity;
+          for (let i = 0; i < st.queue.length; i += 1) {
+            const r = st.queue[i];
+            if (!r || r.status !== 'queued' || !r.inQueue) continue;
+            if ((r.prio || 0) < bestPrio) { bestPrio = r.prio || 0; best = i; }
+          }
+          if (best < 0) { st.queue.length = 0; break; }
+          const rec = st.queue.splice(best, 1)[0];
+          rec.inQueue = false;
+          if (rec.status !== 'queued' || !st.tiles.has(rec.key)) continue;
+          if (rec.failedAt && Date.now() - rec.failedAt < 60000) continue;
+          rec.status = 'loading';
+          rec.fetchStarted = Date.now();
+          st.active += 1;
+          const url = `${SPATIAL_CITY3D_TILE_URL}/${rec.x}/${rec.y}`;
+          fetch(url, { mode: 'cors', credentials: 'omit' })
+            .then((res) => {
+              if (!res || !res.ok) throw new Error('city3d-http-' + (res ? res.status : 0));
+              return res.arrayBuffer();
+            })
+            .then((buf) => {
+              st.active = Math.max(0, st.active - 1);
+              if (st.tiles.get(rec.key) === rec && !st.failed) {
+                try {
+                  const layer = spatialMvtParseTile(buf);
+                  const n = 1 << SPATIAL_CITY3D_TILE_ZOOM;
+                  const tyNorth = (1 - 2 * ((rec.y + 0.5) / n)) * SPATIAL_CITY3D_MERC_R;
+                  const tileLat = spatialLatFromMercYN(tyNorth);
+                  const geom = spatialCity3dBuildTileGeometry(layer, tileLat);
+                  rec.geom = geom;
+                  rec.buildings = geom.buildings;
+                  rec.total = geom.total;
+                  rec.status = 'loaded';
+                  rec.fetchedAt = Date.now();
+                  rec.failedAt = 0;
+                  st.loadedTotal += 1;
+                  st.version += 1;
+                  st.frameValid = false;
+                } catch (err) {
+                  rec.status = 'failed'; rec.failedAt = Date.now();
+                  st.failedTotal += 1;
+                }
+              }
+              spatialCity3dPump();
+            })
+            .catch(() => {
+              st.active = Math.max(0, st.active - 1);
+              if (st.tiles.get(rec.key) === rec) {
+                rec.status = 'failed'; rec.failedAt = Date.now(); rec.inQueue = false;
+                st.failedTotal += 1;
+                if (st.loadedTotal === 0 && st.failedTotal >= 6) {
+                  st.failed = true; st.failedAt = Date.now(); st.ramp = 0; st.target = 0;
+                  st.lastStats.active = false;
+                  st.lastStats.tilesFailed = st.failedTotal;
+                  st.lastStats.tilesLoaded = 0;
+                  st.lastStats.buildings = 0;
+                  st.lastStats.drawn = 0;
+                  st.lastStats.groundDrawn = 0;
+                }
+              }
+              spatialCity3dPump();
+            });
+        }
+      }
+
+      // ── Offscreen WebGL renderer: ground plane, satellite tiles, shadows, buildings ──
+      function spatialCity3dCompile(gl, type, src) {
+        const sh = gl.createShader(type);
+        if (!sh) return null;
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) return null;
+        return sh;
+      }
+      function spatialCity3dProgram(gl, vsSrc, fsSrc, attribs, uniforms) {
+        const vs = spatialCity3dCompile(gl, gl.VERTEX_SHADER, vsSrc);
+        const fs = spatialCity3dCompile(gl, gl.FRAGMENT_SHADER, fsSrc);
+        if (!vs || !fs) return null;
+        const program = gl.createProgram();
+        gl.attachShader(program, vs);
+        gl.attachShader(program, fs);
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
+        const out = { program, a: {}, u: {} };
+        for (const n of attribs) out.a[n] = gl.getAttribLocation(program, n);
+        for (const n of uniforms) out.u[n] = gl.getUniformLocation(program, n);
+        return out;
+      }
+      function spatialCity3dEnsureGL() {
+        const st = spatialCity3d;
+        if (st.gl) return st.gl;
+        if (st.glFailed) return null;
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = 2; canvas.height = 2;
+          const attrs = { alpha: false, antialias: true, depth: true, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' };
+          const gl = canvas.getContext('webgl', attrs) || canvas.getContext('experimental-webgl', attrs);
+          if (!gl) { st.glFailed = true; return null; }
+          const groundVS = [
+            'attribute vec2 aPos;',
+            'uniform mat4 uVP;',
+            'uniform vec4 uRect;',
+            'uniform vec4 uUvRect;',
+            'varying vec2 vUv;',
+            'varying vec3 vPos;',
+            'void main(){',
+            '  float x = mix(uRect.x, uRect.z, aPos.x);',
+            '  float z = mix(uRect.y, uRect.w, aPos.y);',
+            '  vUv = mix(uUvRect.xy, uUvRect.zw, aPos); vPos = vec3(x, 0.0, z);',
+            '  gl_Position = uVP * vec4(vPos, 1.0);',
+            '}',
+          ].join('\n');
+          const groundFS = [
+            'precision mediump float;',
+            'varying vec2 vUv;',
+            'varying vec3 vPos;',
+            'uniform sampler2D uTex;',
+            'uniform vec3 uCam;',
+            'uniform vec3 uFogColor;',
+            'uniform vec2 uFog;',
+            'void main(){',
+            '  vec3 c = texture2D(uTex, vUv).rgb;',
+            '  float lum = dot(c, vec3(0.299, 0.587, 0.114));',
+            '  c = mix(vec3(lum), c, 1.08);',
+            '  c = c * vec3(0.96, 1.0, 1.04) + vec3(0.012, 0.02, 0.032);',
+            '  float d = length(vPos - uCam);',
+            '  float f = smoothstep(uFog.x, uFog.y, d);',
+            '  c = mix(c, uFogColor, f);',
+            '  gl_FragColor = vec4(c, 1.0);',
+            '}',
+          ].join('\n');
+          const baseVS = [
+            'attribute vec2 aPos;',
+            'uniform mat4 uVP;',
+            'varying vec3 vPos;',
+            'void main(){',
+            '  vPos = vec3(aPos.x, -1.2, aPos.y);',
+            '  gl_Position = uVP * vec4(vPos, 1.0);',
+            '}',
+          ].join('\n');
+          const baseFS = [
+            'precision mediump float;',
+            'varying vec3 vPos;',
+            'uniform vec3 uCam;',
+            'uniform vec3 uFogColor;',
+            'uniform vec2 uFog;',
+            'uniform vec3 uBaseColor;',
+            'void main(){',
+            '  float d = length(vPos - uCam);',
+            '  float f = smoothstep(uFog.x * 0.62, uFog.y, d);',
+            '  gl_FragColor = vec4(mix(uBaseColor, uFogColor, f), 1.0);',
+            '}',
+          ].join('\n');
+          const shadowVS = [
+            'attribute vec2 aPos;',
+            'uniform mat4 uVP;',
+            'uniform vec3 uOffset;',
+            'uniform float uCos;',
+            'varying vec3 vPos;',
+            'void main(){',
+            '  vPos = vec3((aPos.x + uOffset.x) * uCos, 0.7, (aPos.y + uOffset.z) * uCos);',
+            '  gl_Position = uVP * vec4(vPos, 1.0);',
+            '}',
+          ].join('\n');
+          const shadowFS = [
+            'precision mediump float;',
+            'varying vec3 vPos;',
+            'uniform vec3 uCam;',
+            'uniform vec2 uFog;',
+            'void main(){',
+            '  float d = length(vPos - uCam);',
+            '  float f = smoothstep(uFog.x, uFog.y, d);',
+            '  gl_FragColor = vec4(0.012, 0.03, 0.07, 0.38 * (1.0 - 0.72 * f));',
+            '}',
+          ].join('\n');
+          const bldVS = [
+            'attribute vec3 aPos;',
+            'attribute vec2 aNrm;',
+            'attribute vec3 aCol;',
+            'attribute vec4 aStyle;',
+            'uniform mat4 uVP;',
+            'uniform vec3 uOffset;',
+            'uniform float uCos;',
+            'varying vec3 vPos;',
+            'varying vec2 vNrm;',
+            'varying vec3 vCol;',
+            'varying vec4 vStyle;',
+            'void main(){',
+            '  vec3 p = vec3((aPos.x + uOffset.x) * uCos, aPos.y, (aPos.z + uOffset.z) * uCos);',
+            '  vPos = p; vNrm = aNrm; vCol = aCol; vStyle = aStyle;',
+            '  gl_Position = uVP * vec4(p, 1.0);',
+            '}',
+          ].join('\n');
+          const bldFS = [
+            'precision highp float;',
+            'varying vec3 vPos;',
+            'varying vec2 vNrm;',
+            'varying vec3 vCol;',
+            'varying vec4 vStyle;',
+            'uniform vec3 uCam;',
+            'uniform vec3 uSun;',
+            'uniform vec3 uFogColor;',
+            'uniform vec2 uFog;',
+            'uniform float uWindowScale;',
+            'float hash21(vec2 p){ p = fract(p * vec2(127.1, 311.7)); p += dot(p, p + 34.23); return fract(p.x * p.y); }',
+            'void main(){',
+            '  float kind = vStyle.y;',
+            '  float seed = vStyle.x;',
+            '  vec3 col;',
+            '  if (kind > 0.5) {',
+            '    float grain = hash21(floor(vPos.xz * 0.35) + seed * 17.0);',
+            '    vec3 base = vCol * (0.92 + 0.10 * grain);',
+            '    float diff = max(uSun.y, 0.0);',
+            '    col = base * (0.48 + 0.64 * diff);',
+            '  } else {',
+            '    vec3 n = vec3(vNrm.x, 0.0, vNrm.y);',
+            '    vec3 V = normalize(uCam - vPos);',
+            '    float horiz = abs(vNrm.x) > abs(vNrm.y) ? vPos.z : vPos.x;',
+            '    float hgt = max(0.0, vPos.y);',
+            '    float cw = 3.6 * uWindowScale;',
+            '    float ch = 3.3 * uWindowScale;',
+            '    vec2 cell = vec2(horiz / cw + seed * 11.0, hgt / ch);',
+            '    vec2 f = fract(cell);',
+            '    float win = smoothstep(0.16, 0.27, f.x) * (1.0 - smoothstep(0.73, 0.84, f.x)) * smoothstep(0.22, 0.33, f.y) * (1.0 - smoothstep(0.74, 0.85, f.y));',
+            '    float rnd = hash21(floor(cell) + seed * 37.0);',
+            '    float diff = max(dot(n, uSun), 0.0);',
+            '    vec3 wall = vCol * (0.38 + 0.68 * diff);',
+            '    wall *= mix(0.66, 1.06, clamp(hgt / 12.0, 0.0, 1.0));',
+            '    vec3 glass = mix(vec3(0.055, 0.10, 0.15), vec3(0.18, 0.31, 0.43), clamp(V.y * 0.7 + 0.26, 0.0, 1.0));',
+            '    glass *= 0.55 + 0.55 * diff;',
+            '    vec3 R = reflect(-uSun, n);',
+            '    glass += vec3(0.52, 0.70, 0.84) * pow(max(dot(R, V), 0.0), 24.0) * 0.55;',
+            '    float lit = step(0.88, rnd);',
+            '    glass = mix(glass, vec3(1.0, 0.80, 0.52), lit * 0.5);',
+            '    float m = win * (0.56 + 0.30 * rnd);',
+            '    col = mix(wall, glass, m);',
+            '    col *= 0.95 + 0.05 * step(0.5, fract(hgt / ch));',
+            '  }',
+            '  float dist = length(vPos - uCam);',
+            '  float fog = smoothstep(uFog.x, uFog.y, dist);',
+            '  col = mix(col, uFogColor, fog);',
+            '  gl_FragColor = vec4(col, 1.0);',
+            '}',
+          ].join('\n');
+          const progGround = spatialCity3dProgram(gl, groundVS, groundFS, ['aPos'], ['uVP', 'uRect', 'uUvRect', 'uTex', 'uCam', 'uFogColor', 'uFog']);
+          const progBase = spatialCity3dProgram(gl, baseVS, baseFS, ['aPos'], ['uVP', 'uCam', 'uFogColor', 'uFog', 'uBaseColor']);
+          const progShadow = spatialCity3dProgram(gl, shadowVS, shadowFS, ['aPos'], ['uVP', 'uOffset', 'uCos', 'uCam', 'uFog']);
+          const progBld = spatialCity3dProgram(gl, bldVS, bldFS, ['aPos', 'aNrm', 'aCol', 'aStyle'], ['uVP', 'uOffset', 'uCos', 'uCam', 'uSun', 'uFogColor', 'uFog', 'uWindowScale']);
+          if (!progGround || !progBase || !progShadow || !progBld) throw new Error('city3d-shader');
+          const unitBuf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, unitBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 1]), gl.STATIC_DRAW);
+          const baseBuf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, baseBuf);
+          const B = 120000;
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-B, -B, B, -B, -B, B, B, -B, B, B, -B, B]), gl.STATIC_DRAW);
+          let aniso = null, anisoMax = 1;
+          try {
+            aniso = gl.getExtension('EXT_texture_filter_anisotropic') || gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic') || null;
+            if (aniso) anisoMax = Math.min(8, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1);
+          } catch (err) { aniso = null; }
+          st.gl = gl; st.canvas = canvas;
+          st.progGround = progGround; st.progBase = progBase; st.progShadow = progShadow; st.progBld = progBld;
+          st.unitBuf = unitBuf; st.baseBuf = baseBuf; st.aniso = aniso; st.anisoMax = anisoMax;
+          st.glGen += 1;
+          st.frameValid = false;
+          st.texSet = new Map();
+          try {
+            canvas.addEventListener('webglcontextlost', (ev) => {
+              try { ev.preventDefault(); } catch (err) { /* ignore */ }
+              st.glFailed = true; st.gl = null; st.ramp = 0; st.target = 0; st.frameValid = false;
+            }, false);
+          } catch (err) { /* ignore */ }
+          return gl;
+        } catch (err) {
+          st.glFailed = true; st.gl = null;
+          return null;
+        }
+      }
+      function spatialCity3dHoleProbe(rec) {
+        // Some Esri World Imagery tiles carry near-black no-data patches (seen over
+        // water at z14). Sample the tile once and flag it so we can borrow parent
+        // zoom imagery for that footprint instead of painting a black hole.
+        if (!rec || !rec.img) return false;
+        if (rec.c3dHole !== undefined) return rec.c3dHole;
+        try {
+          const st = spatialCity3d;
+          if (!st.probeCanvas) {
+            const c = document.createElement('canvas');
+            c.width = 8; c.height = 8;
+            st.probeCanvas = c;
+            st.probeCtx = c.getContext('2d', { willReadFrequently: true });
+          }
+          const pc = st.probeCtx;
+          if (!pc) { rec.c3dHole = false; return false; }
+          pc.clearRect(0, 0, 8, 8);
+          pc.drawImage(rec.img, 0, 0, 8, 8);
+          const d = pc.getImageData(0, 0, 8, 8).data;
+          let dark = 0;
+          for (let i = 0; i < d.length; i += 4) {
+            if (d[i + 3] < 16 || (d[i] + d[i + 1] + d[i + 2]) < 66) dark += 1;
+          }
+          rec.c3dHole = dark >= 22;
+        } catch (err) {
+          rec.c3dHole = false;
+        }
+        return rec.c3dHole;
+      }
+      function spatialCity3dAncestorTile(zg, x, y, ensure) {
+        let ax = x, ay = y, lv = zg;
+        let u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+        for (let up = 0; up < 3 && lv > 3; up += 1) {
+          const ox = ((ax % 2) + 2) % 2, oy = ((ay % 2) + 2) % 2;
+          u0 = (ox + u0) * 0.5; u1 = (ox + u1) * 0.5;
+          v0 = (oy + v0) * 0.5; v1 = (oy + v1) * 0.5;
+          ax = Math.floor(ax / 2); ay = Math.floor(ay / 2); lv -= 1;
+          const nn = 1 << lv;
+          const wx = ((ax % nn) + nn) % nn;
+          const wy = clamp(ay, 0, nn - 1);
+          if (ensure) spatialImageryEnsure(lv, wx, wy);
+          const rec = spatialImagery.cache.get(`${lv}/${wx}/${wy}`);
+          if (rec && rec.loaded && rec.img && !spatialCity3dHoleProbe(rec)) {
+            return { rec, uv: [u0, v0, u1, v1], lv, ax: wx, ay: wy };
+          }
+        }
+        return null;
+      }
+      function spatialCity3dUploadGroundTex(gl, rec) {
+        const st = spatialCity3d;
+        const gen = st.glGen;
+        if (rec.c3d && rec.c3d.gen === gen && rec.c3d.tex) { rec.c3d.used = Date.now(); return rec.c3d.tex; }
+        if (rec.c3d && rec.c3d.tex) { try { gl.deleteTexture(rec.c3d.tex); } catch (err) { /* ignore */ } }
+        const tex = gl.createTexture();
+        if (!tex) return null;
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        try {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, rec.img);
+          gl.generateMipmap(gl.TEXTURE_2D);
+          if (st.aniso && st.anisoMax > 1) gl.texParameterf(gl.TEXTURE_2D, st.aniso.TEXTURE_MAX_ANISOTROPY_EXT, st.anisoMax);
+        } catch (err) {
+          try { gl.deleteTexture(tex); } catch (e2) { /* ignore */ }
+          return null;
+        }
+        rec.c3d = { gen, tex, used: Date.now() };
+        if (!st.texSet) st.texSet = new Map();
+        st.texSet.set(rec.key, { tex, gen, used: Date.now() });
+        if (st.texSet.size > 56) {
+          const now = Date.now();
+          for (const [k, v] of st.texSet) {
+            if (st.texSet.size <= 44) break;
+            if (v.gen !== gen || now - v.used > 9000) {
+              try { gl.deleteTexture(v.tex); } catch (err) { /* ignore */ }
+              const rr = spatialImagery.cache.get(k);
+              if (rr && rr.c3d && rr.c3d.tex === v.tex) rr.c3d = null;
+              st.texSet.delete(k);
+            }
+          }
+        }
+        return tex;
+      }
+      function spatialCity3dUploadTileGeom(gl, rec) {
+        const st = spatialCity3d;
+        const gen = st.glGen;
+        if (rec.glOwner === gen && rec.vboMain) return true;
+        const g = rec.geom;
+        if (!g) return false;
+        const vboMain = gl.createBuffer();
+        if (!vboMain) return false;
+        gl.bindBuffer(gl.ARRAY_BUFFER, vboMain);
+        gl.bufferData(gl.ARRAY_BUFFER, g.main, gl.STATIC_DRAW);
+        let vboShadow = null;
+        if (g.shadows && g.shadows.length) {
+          vboShadow = gl.createBuffer();
+          if (vboShadow) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, vboShadow);
+            gl.bufferData(gl.ARRAY_BUFFER, g.shadows, gl.STATIC_DRAW);
+          }
+        }
+        rec.vboMain = vboMain;
+        rec.vboShadow = vboShadow;
+        rec.vboCount = Math.floor(g.main.length / 12);
+        rec.vboShadowCount = vboShadow ? Math.floor(g.shadows.length / 2) : 0;
+        rec.glOwner = gen;
+        rec.geom = null;
+        return true;
+      }
+      function spatialCity3dEligible(cam, w, h, options) {
+        const st = spatialCity3d;
+        if (spatial.mode !== 'map') return false;
+        if (st.glFailed) return false;
+        const segs = options && options.routeSegments !== undefined
+          ? options.routeSegments
+          : (spatial.map && spatial.map.routeSegments);
+        if (segs && segs.length) return false;
+        const zoom = Number(cam && cam.zoom) || 0;
+        if (zoom < SPATIAL_CITY3D_MIN_ZOOM) return false;
+        if (spatialEarthActive(cam, w, h, options)) return false;
+        if (!spatialImageryActive(zoom)) return false;
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+        if (st.failed) {
+          if (Date.now() - (st.failedAt || 0) < 90000) return false;
+          st.failed = false; st.failedTotal = 0; st.failedAt = 0;
+        }
+        return true;
+      }
+      function spatialCity3dGroundGrid(cam, w, h, info) {
+        const cx = spatialMercXFromLng(cam.center[0]);
+        const cy = spatialMercYFromLat(cam.center[1]);
+        // Visible ground footprint = trapezoid formed by the four screen corners.
+        const corners = [[-1, -1], [1, -1], [-1, 1], [1, 1]];
+        const pts = [];
+        for (let i = 0; i < 4; i += 1) {
+          const g = spatialCity3dRayGround(corners[i][0], corners[i][1], info);
+          if (g) pts.push(g);
+        }
+        if (pts.length < 4) return { zg: 0, n: 0, tiles: [], cx, cy };
+        const zBot = Math.max(pts[0].z, pts[1].z);
+        const zTop = Math.min(pts[2].z, pts[3].z);
+        const xBot = Math.max(Math.abs(pts[0].x), Math.abs(pts[1].x));
+        const xTop = Math.max(Math.abs(pts[2].x), Math.abs(pts[3].x));
+        const maxTiles = w <= 760 ? 40 : 48;
+        const buildAt = (zg) => {
+          const n = 1 << zg;
+          const k = n / (SPATIAL_CITY3D_WORLD_M * info.cosLat);
+          const txC = ((cx / SPATIAL_CITY3D_MERC_R) + 1) * 0.5 * n;
+          const tyC = (1 - (cy / SPATIAL_CITY3D_MERC_R)) * 0.5 * n;
+          const tzFar = tyC + zTop * k;
+          const tzNear = tyC + zBot * k;
+          const span = Math.max(1e-6, tzNear - tzFar);
+          const halfFar = xTop * k, halfNear = xBot * k;
+          const y0 = Math.max(0, Math.floor(tzFar - 0.2));
+          const y1 = Math.min(n - 1, Math.floor(tzNear + 0.2));
+          const list = [];
+          for (let yy = y0; yy <= y1; yy += 1) {
+            const f0 = clamp((yy - tzFar) / span, 0, 1);
+            const f1 = clamp((yy + 1 - tzFar) / span, 0, 1);
+            const hw = Math.max(halfFar + (halfNear - halfFar) * f0, halfFar + (halfNear - halfFar) * f1) + 0.3;
+            const xa = Math.floor(txC - hw), xb = Math.floor(txC + hw);
+            for (let xx = xa; xx <= xb; xx += 1) {
+              list.push({ rawX: xx, rawY: yy, x: ((xx % n) + n) % n, y: yy, d: 0 });
+            }
+          }
+          return { n, list };
+        };
+        let zg = 17;
+        let built = buildAt(zg);
+        while (zg > 6 && built.list.length > maxTiles) {
+          zg -= 1;
+          built = buildAt(zg);
+        }
+        const tiles = built.list;
+        // Queue far (north) tiles first so the nearest ground tiles load first.
+        const order = tiles.slice().sort((a, b) => b.rawY - a.rawY);
+        for (let i = order.length - 1; i >= 0; i -= 1) spatialImageryEnsure(zg, order[i].x, order[i].y);
+        return { zg, n: built.n, tiles, cx, cy };
+      }
+      function spatialCity3dBuildingGrid(cam) {
+        const z = SPATIAL_CITY3D_TILE_ZOOM, n = 1 << z;
+        const cx = spatialMercXFromLng(cam.center[0]);
+        const cy = spatialMercYFromLat(cam.center[1]);
+        const fx = ((cx / SPATIAL_CITY3D_MERC_R) + 1) * 0.5 * n;
+        const fy = (1 - (cy / SPATIAL_CITY3D_MERC_R)) * 0.5 * n;
+        const tx = Math.floor(fx), ty = Math.floor(fy);
+        const colStart = tx - 1, colEnd = tx + 1;
+        const rowStart = ty - 2, rowEnd = ty + 1;
+        const list = [];
+        for (let yy = Math.max(0, rowStart); yy <= Math.min(n - 1, rowEnd); yy += 1) {
+          for (let xx = colStart; xx <= colEnd; xx += 1) {
+            const wx = ((xx % n) + n) % n;
+            const dx = xx + 0.5 - fx;
+            const dy = (yy + 0.5 - fy) * (yy < ty ? 0.72 : (yy > ty ? 1.25 : 1.0));
+            list.push({ x: wx, y: yy, rawX: xx, rawY: yy, key: `${z}/${wx}/${yy}`, d: dx * dx + dy * dy });
+          }
+        }
+        list.sort((a, b) => a.d - b.d);
+        return { z, n, tx, ty, list };
+      }
+      function spatialCity3dPrefetch(center, zoom) {
+        const st = spatialCity3d;
+        if (st.glFailed || st.failed) return;
+        if (!(Number(zoom) >= SPATIAL_CITY3D_MIN_ZOOM)) return;
+        if (!spatialImagery.enabled) return;
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+        if (spatial.mode === 'route') return;
+        const bg = spatialCity3dBuildingGrid({ center: [Number(center[0]) || 0, Number(center[1]) || 0], zoom: Number(zoom) || 0 });
+        for (let i = 0; i < bg.list.length; i += 1) spatialCity3dEnsure(bg.list[i].x, bg.list[i].y, i);
+      }
+      function spatialCity3dUpdate(cam, w, h, options, nowMs) {
+        const st = spatialCity3d;
+        const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : performance.now();
+        const dt = Math.min(0.1, Math.max(0, (now - (st.lastAt || now)) / 1000));
+        st.lastAt = now;
+        const eligible = spatialCity3dEligible(cam, w, h, options);
+        st.eligible = eligible;
+        if (!eligible) {
+          st.target = 0;
+          st.grid = { list: [], loaded: 0, total: 0, failed: 0, buildings: 0, loading: false };
+          st.groundList = [];
+          st.groundLoadedSig = '';
+          st.lastStats.active = false;
+          st.lastStats.currentGrid = false;
+          st.ramp = Math.max(0, st.ramp - dt * 3.4);
+          if (st.ramp < 0.01) st.ramp = 0;
+          if (st.ramp === 0) { st.lastStats.drawn = 0; st.lastStats.groundDrawn = 0; }
+          return false;
+        }
+        const info = spatialCity3dCameraFor(cam, w, h);
+        const gg = spatialCity3dGroundGrid(cam, w, h, info);
+        st.groundTileZoom = gg.zg;
+        st.groundList = gg.tiles;
+        const gSig = [];
+        for (let i = 0; i < gg.tiles.length; i += 1) {
+          const t = gg.tiles[i];
+          const rec = spatialImagery.cache.get(`${gg.zg}/${t.x}/${t.y}`);
+          if (!rec || !rec.loaded || !rec.img) continue;
+          if (!spatialCity3dHoleProbe(rec)) { gSig.push(`${t.x}:${t.y}`); continue; }
+          const anc = spatialCity3dAncestorTile(gg.zg, t.x, t.y, true);
+          if (anc) gSig.push(`${t.x}:${t.y}~${anc.lv}:${anc.ax},${anc.ay}`);
+        }
+        st.groundLoadedSig = `${gg.zg}|${gSig.join(',')}`;
+        const bg = spatialCity3dBuildingGrid(cam);
+        let loaded = 0, failed = 0, buildings = 0, loading = false;
+        for (let i = 0; i < bg.list.length; i += 1) {
+          const rec = spatialCity3dEnsure(bg.list[i].x, bg.list[i].y, i);
+          if (rec.status === 'loaded') { loaded += 1; buildings += rec.buildings || 0; }
+          else if (rec.status === 'failed') failed += 1;
+          else loading = true;
+        }
+        st.grid = { list: bg.list, loaded, total: bg.list.length, failed, buildings, loading };
+        const dataReady = loaded >= 1 && buildings >= 20;
+        let target = 0;
+        if (dataReady) target = 1;
+        else if (st.ramp > 0.35 && loading && failed === 0) target = 1;
+        st.target = target;
+        const speed = target > st.ramp ? 3.6 : 4.6;
+        st.ramp += (target - st.ramp) * Math.min(1, dt * speed);
+        if (st.ramp < 0.004) st.ramp = 0;
+        if (st.ramp > 0.998) st.ramp = 1;
+        const ls = st.lastStats;
+        ls.pitch = info.pitchDeg;
+        ls.fov = info.fovDeg;
+        ls.zoom3d = Number(info.z3.toFixed(2));
+        ls.tilesLoaded = loaded;
+        ls.tilesTotal = bg.list.length;
+        ls.tilesFailed = failed;
+        ls.buildings = buildings;
+        ls.groundTileZoom = gg.zg;
+        ls.groundTotal = gg.tiles.length;
+        ls.groundDrawn = gSig.length;
+        ls.active = st.ramp > 0.5;
+        ls.currentGrid = true;
+        return true;
+      }
+      function spatialCity3dDraw(cam, w, h, nowSec) {
+        const st = spatialCity3d;
+        const gl = spatialCity3dEnsureGL();
+        if (!gl) return null;
+        const info = spatialCity3dCameraFor(cam, w, h);
+        const glDpr = Math.min(Number(spatialDpr) || 1, 1.6);
+        const pw = Math.max(1, Math.round(w * glDpr));
+        const ph = Math.max(1, Math.round(h * glDpr));
+        if (st.canvas.width !== pw || st.canvas.height !== ph) {
+          st.canvas.width = pw; st.canvas.height = ph; st.frameValid = false;
+        }
+        const centerX = spatialMercXFromLng(cam.center[0]);
+        const centerY = spatialMercYFromLat(cam.center[1]);
+        const grid = st.grid;
+        const gList = st.groundList || [];
+        const zgForStats = st.groundTileZoom || clamp(Math.round(info.zoom + 0.8), 3, 17);
+        const key = [
+          pw, ph, Number(cam.center[0]).toFixed(6), Number(cam.center[1]).toFixed(6), Number(cam.zoom).toFixed(4),
+          st.version, st.glGen, st.groundLoadedSig || '', grid.loaded || 0, grid.buildings || 0,
+        ].join('|');
+        if (st.frameValid && st.frameKey === key && st.lastCamKey === key) {
+          const ls = st.lastStats;
+          spatialImagery.lastStats = { drawn: ls.groundDrawn || 0, total: ls.groundTotal || 0, z: zgForStats, zoom: Number(Number(cam.zoom).toFixed(2)) };
+          return { drawn: ls.drawn || 0, groundDrawn: ls.groundDrawn || 0, groundTotal: ls.groundTotal || 0, cached: true };
+        }
+        gl.viewport(0, 0, pw, ph);
+        gl.disable(gl.BLEND);
+        gl.disable(gl.DEPTH_TEST);
+        gl.disable(gl.CULL_FACE);
+        gl.depthMask(false);
+        const fog = SPATIAL_CITY3D_FOG;
+        gl.clearColor(fog[0], fog[1], fog[2], 1);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        const proj = spatialCity3dPerspective(info.fovRad, info.aspect, info.near, info.far);
+        const view = spatialCity3dLookAt([0, info.H, info.D], [0, 0, 0], [0, 1, 0]);
+        const vp = spatialCity3dMulMat(proj, view);
+        const eye = [0, info.H, info.D];
+        const fogVec = [info.fogNear, info.fogFar];
+        // 1) Base ground plane (haze / base colour where tiles are still loading).
+        gl.useProgram(st.progBase.program);
+        gl.uniformMatrix4fv(st.progBase.u.uVP, false, vp);
+        gl.uniform3f(st.progBase.u.uCam, eye[0], eye[1], eye[2]);
+        gl.uniform3f(st.progBase.u.uFogColor, fog[0], fog[1], fog[2]);
+        gl.uniform2f(st.progBase.u.uFog, fogVec[0], fogVec[1]);
+        gl.uniform3f(st.progBase.u.uBaseColor, SPATIAL_CITY3D_BASE_COLOR[0], SPATIAL_CITY3D_BASE_COLOR[1], SPATIAL_CITY3D_BASE_COLOR[2]);
+        gl.bindBuffer(gl.ARRAY_BUFFER, st.baseBuf);
+        gl.enableVertexAttribArray(st.progBase.a.aPos);
+        gl.vertexAttribPointer(st.progBase.a.aPos, 2, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        // 2) Live satellite ground tiles (Esri World Imagery).
+        gl.useProgram(st.progGround.program);
+        gl.uniformMatrix4fv(st.progGround.u.uVP, false, vp);
+        gl.uniform3f(st.progGround.u.uCam, eye[0], eye[1], eye[2]);
+        gl.uniform3f(st.progGround.u.uFogColor, fog[0], fog[1], fog[2]);
+        gl.uniform2f(st.progGround.u.uFog, fogVec[0], fogVec[1]);
+        gl.uniform1i(st.progGround.u.uTex, 0);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, st.unitBuf);
+        gl.enableVertexAttribArray(st.progGround.a.aPos);
+        gl.vertexAttribPointer(st.progGround.a.aPos, 2, gl.FLOAT, false, 0, 0);
+        const zg = zgForStats;
+        const gn = 1 << zg;
+        let groundDrawn = 0;
+        for (let i = 0; i < gList.length; i += 1) {
+          const t = gList[i];
+          if (zg !== (st.groundTileZoom || zg)) continue;
+          const rec = spatialImagery.cache.get(`${zg}/${t.x}/${t.y}`);
+          if (!rec || !rec.loaded || !rec.img) continue;
+          let texRec = rec, uv = null;
+          if (spatialCity3dHoleProbe(rec)) {
+            const anc = spatialCity3dAncestorTile(zg, t.x, t.y, true);
+            if (!anc) continue;
+            texRec = anc.rec; uv = anc.uv;
+          }
+          const tex = spatialCity3dUploadGroundTex(gl, texRec);
+          if (!tex) continue;
+          const tx0 = ((t.rawX / gn) * 2 - 1) * SPATIAL_CITY3D_MERC_R;
+          const tx1 = (((t.rawX + 1) / gn) * 2 - 1) * SPATIAL_CITY3D_MERC_R;
+          const tn0 = (1 - 2 * (t.rawY / gn)) * SPATIAL_CITY3D_MERC_R;
+          const tn1 = (1 - 2 * ((t.rawY + 1) / gn)) * SPATIAL_CITY3D_MERC_R;
+          const x0 = (tx0 - centerX) * info.cosLat, x1 = (tx1 - centerX) * info.cosLat;
+          const z0 = (centerY - tn0) * info.cosLat, z1 = (centerY - tn1) * info.cosLat;
+          gl.uniform4f(st.progGround.u.uRect, x0, z0, x1, z1);
+          gl.uniform4f(st.progGround.u.uUvRect, uv ? uv[0] : 0, uv ? uv[1] : 0, uv ? uv[2] : 1, uv ? uv[3] : 1);
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+          groundDrawn += 1;
+        }
+        // 3) Extruded OSM buildings with ground shadows.
+        const nTile = 1 << SPATIAL_CITY3D_TILE_ZOOM;
+        const tiles = grid.list || [];
+        const ready = [];
+        let uploadsLeft = 2;
+        let uploadPending = false;
+        for (let i = 0; i < tiles.length; i += 1) {
+          const rec = st.tiles.get(tiles[i].key);
+          if (!rec || rec.status !== 'loaded') continue;
+          if (!(rec.glOwner === st.glGen && rec.vboMain)) {
+            // Upload at most a couple of tile VBOs per frame so first paint
+            // stays smooth while a city's buildings stream in.
+            if (uploadsLeft <= 0) { uploadPending = true; continue; }
+            if (!spatialCity3dUploadTileGeom(gl, rec)) continue;
+            uploadsLeft -= 1;
+          }
+          ready.push({ rec, tile: tiles[i] });
+        }
+        let drawn = 0;
+        if (ready.length) {
+          // Shadows first (no depth test, alpha blended over the ground).
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+          gl.useProgram(st.progShadow.program);
+          gl.uniformMatrix4fv(st.progShadow.u.uVP, false, vp);
+          gl.uniform3f(st.progShadow.u.uCam, eye[0], eye[1], eye[2]);
+          gl.uniform2f(st.progShadow.u.uFog, fogVec[0], fogVec[1]);
+          gl.uniform1f(st.progShadow.u.uCos, info.cosLat);
+          let shadowBound = -1;
+          for (let i = 0; i < ready.length; i += 1) {
+            const rec = ready[i].rec;
+            if (!rec.vboShadow || !rec.vboShadowCount) continue;
+            const anchorX = ((rec.x + 0.5) / nTile * 2 - 1) * SPATIAL_CITY3D_MERC_R;
+            const anchorN = (1 - 2 * ((rec.y + 0.5) / nTile)) * SPATIAL_CITY3D_MERC_R;
+            let dx = anchorX - centerX;
+            if (dx > SPATIAL_CITY3D_MERC_R) dx -= SPATIAL_CITY3D_MERC_R * 2;
+            else if (dx < -SPATIAL_CITY3D_MERC_R) dx += SPATIAL_CITY3D_MERC_R * 2;
+            const dz = centerY - anchorN;
+            gl.uniform3f(st.progShadow.u.uOffset, dx, 0, dz);
+            if (shadowBound !== i) {
+              gl.bindBuffer(gl.ARRAY_BUFFER, rec.vboShadow);
+              gl.enableVertexAttribArray(st.progShadow.a.aPos);
+              gl.vertexAttribPointer(st.progShadow.a.aPos, 2, gl.FLOAT, false, 0, 0);
+              shadowBound = i;
+            }
+            gl.drawArrays(gl.TRIANGLES, 0, rec.vboShadowCount);
+          }
+          gl.disable(gl.BLEND);
+          // Buildings with depth test so facades occlude each other and footprints.
+          gl.enable(gl.DEPTH_TEST);
+          gl.depthFunc(gl.LEQUAL);
+          gl.depthMask(true);
+          gl.clear(gl.DEPTH_BUFFER_BIT);
+          gl.useProgram(st.progBld.program);
+          gl.uniformMatrix4fv(st.progBld.u.uVP, false, vp);
+          gl.uniform3f(st.progBld.u.uCam, eye[0], eye[1], eye[2]);
+          gl.uniform3f(st.progBld.u.uSun, SPATIAL_CITY3D_LIGHT[0], SPATIAL_CITY3D_LIGHT[1], SPATIAL_CITY3D_LIGHT[2]);
+          gl.uniform3f(st.progBld.u.uFogColor, fog[0], fog[1], fog[2]);
+          gl.uniform2f(st.progBld.u.uFog, fogVec[0], fogVec[1]);
+          gl.uniform1f(st.progBld.u.uWindowScale, clamp(info.mpp / 2.2, 1.0, 5.5));
+          gl.uniform1f(st.progBld.u.uCos, info.cosLat);
+          const A = st.progBld.a;
+          for (let i = 0; i < ready.length; i += 1) {
+            const rec = ready[i].rec;
+            if (!rec.vboMain || !rec.vboCount) continue;
+            const anchorX = ((rec.x + 0.5) / nTile * 2 - 1) * SPATIAL_CITY3D_MERC_R;
+            const anchorN = (1 - 2 * ((rec.y + 0.5) / nTile)) * SPATIAL_CITY3D_MERC_R;
+            let dx = anchorX - centerX;
+            if (dx > SPATIAL_CITY3D_MERC_R) dx -= SPATIAL_CITY3D_MERC_R * 2;
+            else if (dx < -SPATIAL_CITY3D_MERC_R) dx += SPATIAL_CITY3D_MERC_R * 2;
+            const dz = centerY - anchorN;
+            gl.uniform3f(st.progBld.u.uOffset, dx, 0, dz);
+            gl.bindBuffer(gl.ARRAY_BUFFER, rec.vboMain);
+            gl.enableVertexAttribArray(A.aPos);
+            gl.vertexAttribPointer(A.aPos, 3, gl.FLOAT, false, 48, 0);
+            gl.enableVertexAttribArray(A.aNrm);
+            gl.vertexAttribPointer(A.aNrm, 2, gl.FLOAT, false, 48, 12);
+            gl.enableVertexAttribArray(A.aCol);
+            gl.vertexAttribPointer(A.aCol, 3, gl.FLOAT, false, 48, 20);
+            gl.enableVertexAttribArray(A.aStyle);
+            gl.vertexAttribPointer(A.aStyle, 4, gl.FLOAT, false, 48, 32);
+            gl.drawArrays(gl.TRIANGLES, 0, rec.vboCount);
+            drawn += rec.buildings || 0;
+          }
+          gl.depthMask(false);
+          gl.disable(gl.DEPTH_TEST);
+        }
+        const ls = st.lastStats;
+        ls.drawn = drawn;
+        ls.groundDrawn = groundDrawn;
+        ls.groundTotal = gList.length;
+        ls.groundTileZoom = zg;
+        spatialImagery.lastStats = { drawn: groundDrawn, total: gList.length, z: zg, zoom: Number(Number(cam.zoom).toFixed(2)) };
+        st.frameKey = key;
+        st.lastCamKey = key;
+        st.frameValid = !uploadPending;
+        return { drawn, groundDrawn, groundTotal: gList.length, cached: false };
+      }
+      function spatialCity3dDrawOverlay(ctx, w, h, cam, options, nowSec, alpha) {
+        const info = spatialCity3dCameraFor(cam, w, h);
+        const cxM = spatialMercXFromLng(cam.center[0]);
+        const cyM = spatialMercYFromLat(cam.center[1]);
+        ctx.save();
+        ctx.globalAlpha *= alpha === undefined ? 1 : alpha;
+        // Subtle sky/atmosphere gradient along the top horizon band.
+        const sky = ctx.createLinearGradient(0, 0, 0, Math.max(120, h * 0.26));
+        sky.addColorStop(0, 'rgba(8, 20, 36, 0.62)');
+        sky.addColorStop(0.55, 'rgba(16, 38, 62, 0.24)');
+        sky.addColorStop(1, 'rgba(16, 38, 62, 0)');
+        ctx.fillStyle = sky;
+        ctx.fillRect(0, 0, w, Math.max(120, h * 0.26));
+        // District / street labels projected onto the tilted ground plane.
+        let dataset = null;
+        try { dataset = spatialDatasetForCamera(cam); } catch (err) { dataset = null; }
+        const labels = dataset && dataset.labels ? dataset.labels : [];
+        const placed = [];
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'left';
+        const fontSize = w <= 760 ? 9 : 10;
+        ctx.font = `500 ${fontSize}px "JetBrains Mono", Consolas, monospace`;
+        for (let i = 0; i < labels.length; i += 1) {
+          const label = labels[i];
+          const text = String(label[0] || '');
+          const kind = label[3] || 'place';
+          if (!text) continue;
+          const p = spatialCity3dProject(label[1], label[2], info, cxM, cyM, w, h);
+          if (!p || !p.visible) continue;
+          if (p.x < 30 || p.x > w - 30 || p.y < 84 || p.y > h - 78) continue;
+          if (p.depth > info.L * 1.95) continue;
+          const tw = ctx.measureText(text).width;
+          const box = { x: p.x - tw / 2 - 9, y: p.y - fontSize - 5, w: tw + 18, h: fontSize + 12 };
+          let clash = false;
+          for (let b = 0; b < placed.length; b += 1) {
+            const q = placed[b];
+            if (box.x < q.x + q.w && box.x + box.w > q.x && box.y < q.y + q.h && box.y + box.h > q.y) { clash = true; break; }
+          }
+          if (clash) continue;
+          placed.push(box);
+          const isWater = kind === 'water';
+          const isPark = kind === 'park';
+          const color = isWater ? 'rgba(150, 216, 248, 0.86)' : isPark ? 'rgba(154, 238, 194, 0.86)' : kind === 'road' ? 'rgba(160, 228, 248, 0.80)' : 'rgba(226, 248, 255, 0.94)';
+          if (kind === 'place') {
+            ctx.fillStyle = 'rgba(120, 240, 255, 0.95)';
+            ctx.beginPath(); ctx.arc(p.x - tw / 2 - 7, p.y, 1.9, 0, Math.PI * 2); ctx.fill();
+          }
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = 'rgba(3, 10, 18, 0.82)';
+          ctx.strokeText(text, p.x, p.y);
+          ctx.fillStyle = color;
+          ctx.fillText(text, p.x, p.y);
+        }
+        // Ground locator reticle at the camera target.
+        if (options && options.locator) {
+          const lp = spatialCity3dProject(options.locator[0], options.locator[1], info, cxM, cyM, w, h);
+          if (lp && lp.visible) {
+            const r = 15 + Math.sin((nowSec || 0) * 2.4) * 2.4;
+            ctx.strokeStyle = 'rgba(93, 242, 255, 0.62)';
+            ctx.lineWidth = 1.25;
+            ctx.beginPath(); ctx.arc(lp.x, lp.y, r, 0, Math.PI * 2); ctx.stroke();
+            ctx.strokeStyle = 'rgba(93, 242, 255, 0.32)';
+            ctx.beginPath(); ctx.arc(lp.x, lp.y, r + 7, 0, Math.PI * 2); ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(lp.x - r - 9, lp.y); ctx.lineTo(lp.x - r + 2, lp.y);
+            ctx.moveTo(lp.x + r - 2, lp.y); ctx.lineTo(lp.x + r + 9, lp.y);
+            ctx.moveTo(lp.x, lp.y - r - 9); ctx.lineTo(lp.x, lp.y - r + 2);
+            ctx.moveTo(lp.x, lp.y + r - 2); ctx.lineTo(lp.x, lp.y + r + 9);
+            ctx.stroke();
+            ctx.fillStyle = 'rgba(223, 252, 255, 0.96)';
+            ctx.beginPath(); ctx.arc(lp.x, lp.y, 2.4, 0, Math.PI * 2); ctx.fill();
+          }
+        }
+        ctx.restore();
+      }
+
       function spatialDrawMapScene(ctx, w, h, camera, opts) {
         const options = opts && typeof opts === 'object' ? opts : {};
         const alpha = options.alpha === undefined ? 1 : options.alpha;
@@ -6664,6 +8104,22 @@
             return;
           }
           if (fadeT < 0.9995) earthOverlay = 1 - fadeT;
+        }
+
+        // 3D city view: at city zoom a WebGL camera tilts over live satellite
+        // ground with extruded OSM buildings. Fully active -> render 3D only;
+        // mid-ramp -> cross-fade over the flat 2D satellite map.
+        const c3 = spatialCity3dUpdate(cam, w, h, options, nowSec * 1000);
+        if (c3 && spatialCity3d.ramp >= 0.999) {
+          const out3d = spatialCity3dDraw(cam, w, h, nowSec);
+          if (out3d) {
+            ctx.drawImage(spatialCity3d.canvas, 0, 0, w, h);
+            spatialCity3dDrawOverlay(ctx, w, h, cam, options, nowSec, 1);
+            spatialDrawEdgeShades(ctx, w, h);
+            ctx.restore();
+            return;
+          }
+          spatialCity3d.ramp = 0; spatialCity3d.target = 0;
         }
 
         // 1) Cached offscreen base: ocean, coloured printed land + texture, borders,
@@ -6693,6 +8149,20 @@
           spatialDrawRoute(ctx, projector, options.routeSegments, nowSec, 1);
         }
         if (options.locator) spatialDrawLocator(ctx, projector, options.locator, nowSec, options.locatorAlpha === undefined ? 1 : options.locatorAlpha);
+
+        // 5b) Mid-ramp cross-fade of the tilting 3D city over the flat satellite map.
+        if (c3 && spatialCity3d.ramp > 0.01) {
+          const out3d = spatialCity3dDraw(cam, w, h, nowSec);
+          if (out3d) {
+            ctx.save();
+            ctx.globalAlpha = clamp(spatialCity3d.ramp, 0, 1);
+            ctx.drawImage(spatialCity3d.canvas, 0, 0, w, h);
+            ctx.restore();
+            spatialCity3dDrawOverlay(ctx, w, h, cam, options, nowSec, spatialCity3d.ramp);
+          } else {
+            spatialCity3d.ramp = 0; spatialCity3d.target = 0;
+          }
+        }
 
         // 6) Earth → map handoff: fade the globe over the flat map in the blend band.
         if (earthOverlay > 0) spatialDrawEarthScene(ctx, w, h, cam, nowSec, earthOverlay);
@@ -7250,6 +8720,29 @@
               attribution: SPATIAL_IMAGERY_ATTRIBUTION,
             };
           })(),
+          city3d: (() => {
+            const st = spatialCity3d.lastStats;
+            const active = Boolean(spatialCity3d.ramp > 0.5 && spatialCity3d.eligible && spatial.mode === 'map' && !spatialCity3d.glFailed);
+            return {
+              active,
+              eligible: Boolean(spatialCity3d.eligible && spatial.mode === 'map'),
+              minZoom: SPATIAL_CITY3D_MIN_ZOOM,
+              pitch: active ? (st.pitch || 0) : 0,
+              fov: active ? (st.fov || 0) : 0,
+              zoom3d: active ? (st.zoom3d || 0) : 0,
+              tilesLoaded: st.tilesLoaded || 0,
+              tilesTotal: st.tilesTotal || 0,
+              tilesFailed: st.tilesFailed || 0,
+              buildings: st.buildings || 0,
+              drawn: active ? (st.drawn || 0) : 0,
+              groundTileZoom: st.groundTileZoom || 0,
+              groundDrawn: active ? (st.groundDrawn || 0) : 0,
+              groundTotal: st.groundTotal || 0,
+              ramp: Number((spatialCity3d.ramp || 0).toFixed(3)),
+              webgl: Boolean(spatialCity3d.gl),
+              attribution: SPATIAL_CITY3D_ATTRIBUTION,
+            };
+          })(),
           ready: Boolean(spatial.ready),
           lastUpdateAt: spatial.lastUpdateAt,
         };
@@ -7571,7 +9064,8 @@
           const vw = spatial.view.width || window.innerWidth || 1440;
           const vh = spatial.view.height || window.innerHeight || 900;
           let credit = '';
-          if (spatialEarthActive(cam, vw, vh, {})) credit = SPATIAL_EARTH_ATTRIBUTION;
+          if (spatialCity3dShifted()) credit = SPATIAL_CITY3D_ATTRIBUTION;
+          else if (spatialEarthActive(cam, vw, vh, {})) credit = SPATIAL_EARTH_ATTRIBUTION;
           else if (spatialImageryActive(cam.zoom)) credit = SPATIAL_IMAGERY_ATTRIBUTION;
           if (credit) {
             setTextIfChanged(mapImageryCredit, credit);
@@ -7651,6 +9145,9 @@
         spatial.camera.center = [toCenter[0], toCenter[1]];
         spatial.camera.zoom = toZoom;
         spatial.lastUpdateAt = Date.now();
+        if (String(options.source || 'api') !== 'route' && toZoom >= SPATIAL_CITY3D_MIN_ZOOM) {
+          try { spatialCity3dPrefetch(toCenter, toZoom); } catch (err) { /* ignore */ }
+        }
       }
       function spatialTransitionProgress(nowMs) {
         const tr = spatial.transition;
@@ -8548,8 +10045,9 @@
         const cam = baseCam || spatial.camera;
         const z0 = clamp(Number(cam.zoom) || 0, SPATIAL_WORLD_MIN_ZOOM, SPATIAL_WORLD_MAX_ZOOM);
         const z1 = clamp(Number(nextZoom), SPATIAL_WORLD_MIN_ZOOM, SPATIAL_WORLD_MAX_ZOOM);
-        const s0 = 256 * Math.pow(2, z0);
-        const s1 = 256 * Math.pow(2, z1);
+        const tilt = spatialCity3dShifted();
+        const s0 = 256 * Math.pow(2, tilt ? spatialCity3dEffectiveZoom(z0) : z0);
+        const s1 = 256 * Math.pow(2, tilt ? spatialCity3dEffectiveZoom(z1) : z1);
         const lng0 = Number(cam.center[0]) || 0;
         const lat0 = clamp(Number(cam.center[1]) || 0, -85, 85);
         const lngAt = spatialWrapLng(lng0 + ((px - w / 2) / s0) * 360);
@@ -8562,7 +10060,8 @@
       }
       function spatialPanByPixels(dx, dy, baseCam) {
         const cam = baseCam || spatial.camera;
-        const s = 256 * Math.pow(2, clamp(Number(cam.zoom) || 0, SPATIAL_WORLD_MIN_ZOOM, SPATIAL_WORLD_MAX_ZOOM));
+        const zc = clamp(Number(cam.zoom) || 0, SPATIAL_WORLD_MIN_ZOOM, SPATIAL_WORLD_MAX_ZOOM);
+        const s = 256 * Math.pow(2, spatialCity3dShifted() ? spatialCity3dEffectiveZoom(zc) : zc);
         const lng = spatialWrapLng((Number(cam.center[0]) || 0) - (dx / s) * 360);
         const t = spatialMercY(cam.center[1]) + dy / s;
         const lat = clamp(spatialLatFromMercY(t), -85, 85);
