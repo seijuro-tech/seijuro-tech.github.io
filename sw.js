@@ -8,7 +8,7 @@
  *  - Install precaches the built dashboard shell (/dashboard/ + the hashed JS/CSS/fonts it references) and the
  *    standalone neural-orb HUD at / so the very first offline launch works, not only after a second online visit.
  */
-const VERSION = 'jarvis-shell-v9';
+const VERSION = 'jarvis-shell-v10';
 const CORE = ['/', '/dashboard/', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 async function putUrl(cache, url) {
